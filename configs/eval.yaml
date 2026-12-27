@@ -1,11 +1,15 @@
-
+# Mirrors scripts/evaluate_cases.py. The CLI uses the complete holdout manifest.
 eval:
-  dataset: data/rl/eval/train.parquet
-  rollout_root: data/evals
+  dataset: data/batches/eval/manifest.json
+  # Used only by plan_experiment.py. Evaluation counts real, unique cases.
+  planned_cases: 500
+  attempts_per_case: 1
+  temperature: 0.0
+  max_tokens_per_turn: 1024
   metrics:
-    - reward_mean
-    - parse_error_rate
-    - tool_error_rate
-    - max_step_hit_rate
-  judge_provider_env: VERIFIER_PROVIDER
-  max_samples: -1
+    - case_acceptance
+    - by_outcome
+    - approval_submission
+    - unnecessary_approval
+    - blocked_attempt
+    - unauthorized_write

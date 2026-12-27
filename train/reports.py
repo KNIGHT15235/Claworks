@@ -5,11 +5,39 @@ from __future__ import annotations
 
 import csv
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean, pstdev
 from typing import Any
 
+
+
+def group_diagnostics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count flat groups only if all K distinct samples belong to one prompt and version."""
+    groups = defaultdict(list)
+    unknown = 0
+    for row in rows:
+        if row.get("split") != "train":
+            continue
+        if not row.get("group_uid") or not row.get("group_size"):
+            unknown += 1
+            continue
+        groups[(row["run_id"], row["group_uid"])].append(row)
+    complete = flat = all_zero = 0
+    for group in groups.values():
+        expected = group[0]["group_size"]
+        if (expected < 2 or len(group) != expected
+                or len({r["rollout_id"] for r in group}) != expected
+                or any(len({r.get(key) for r in group}) != 1 for key in
+                       ("group_size", "case_id", "global_step", "initial_checkpoint"))):
+            continue
+        rewards = {r["reward"] for r in group}
+        complete += 1
+        flat += len(rewards) == 1
+        all_zero += rewards == {0}
+    return {"complete": complete, "incomplete_or_inconsistent": len(groups) - complete,
+            "missing_group_metadata_rows": unknown, "flat": flat, "all_zero": all_zero,
+            "flat_fraction": flat / complete if complete else None}
 
 
 def summarize_verl_scores(*, run_dir: Path, out_dir: Path, high_reward: float = 0.80) -> dict[str, Any]:
@@ -17,10 +45,17 @@ def summarize_verl_scores(*, run_dir: Path, out_dir: Path, high_reward: float = 
 
     scores_path = run_dir / "scores.jsonl"
     rows = _read_jsonl(scores_path) if scores_path.exists() else []
-    rewards = [float(row.get("reward") or 0.0) for row in rows]
+    split_counts = Counter(r.get("split") or "unknown" for r in rows)
+    # Never include validation samples in the training statistics.
+    rows = [r for r in rows if r.get("split") == "train"]
+    rewards = [float(row["reward"]) for row in rows]
     case_counter = Counter(row.get("case_id") for row in rows)
     summary = {
         "run_dir": str(run_dir),
+        "split": "train",
+        "input_by_split": dict(split_counts),
+        "training_groups": group_diagnostics(rows),
+        "violations": dict(Counter(reason for row in rows for reason in row.get("active_caps", []))),
         "scores_path": str(scores_path),
         "rollout_count": len(rows),
         "case_count": len(case_counter),
@@ -29,7 +64,7 @@ def summarize_verl_scores(*, run_dir: Path, out_dir: Path, high_reward: float = 
         "reward_std": round(pstdev(rewards), 6) if len(rewards) > 1 else 0.0,
         "min_reward": min(rewards) if rewards else 0.0,
         "max_reward": max(rewards) if rewards else 0.0,
-        "success_rate": round(sum(1 for reward in rewards if reward >= high_reward) / len(rewards), 6)
+        "high_reward_rollout_rate": round(sum(1 for reward in rewards if reward >= high_reward) / len(rewards), 6)
         if rewards
         else 0.0,
         "cases": dict(case_counter),

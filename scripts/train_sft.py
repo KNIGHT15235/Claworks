@@ -29,24 +29,26 @@ def main() -> int:
     # 1) 本项目侧路径：model、train/val parquet、save path。
     # 2) verl 训练 override：max_length、batch、lr、logger、step 等。
     parser.add_argument("--model", default="models/original_model/Qwen3-8B")
-    parser.add_argument("--train-file", default="data/sft/stage5/train.parquet")
-    parser.add_argument("--val-file", default="data/sft/stage5/val.parquet")
-    parser.add_argument("--save-path", default="checkpoints/sft/stage5_qwen3_8b")
-    parser.add_argument("--experiment", default="sft_stage5")
+    parser.add_argument("--train-file", default="data/sft/v2/train.parquet")
+    parser.add_argument("--val-file", default="data/sft/v2/val.parquet")
+    parser.add_argument("--save-path", default="checkpoints/sft/v2_qwen3_8b")
+    parser.add_argument("--experiment", default="sft_v2")
     parser.add_argument("--project", default=None)
-    parser.add_argument("--train-max-samples", type=int, default=1)
-    parser.add_argument("--val-max-samples", type=int, default=1)
-    parser.add_argument("--total-training-steps", type=int, default=1)
-    parser.add_argument("--test-freq", type=int, default=1)
+    parser.add_argument("--train-max-samples", type=int, default=272)
+    parser.add_argument("--val-max-samples", type=int, default=28)
+    parser.add_argument("--total-epochs", type=int, default=1)
+    parser.add_argument("--model-dtype", default="bfloat16")
+    parser.add_argument("--total-training-steps", type=int)
+    parser.add_argument("--test-freq", type=int, default=20)
     parser.add_argument("--save-freq", default="-1")
     parser.add_argument("--max-length", type=int, default=12288)
-    parser.add_argument("--truncation", choices=["error", "left", "right"], default="left")
-    parser.add_argument("--train-batch-size", type=int, default=1)
+    parser.add_argument("--truncation", choices=["error", "right"], default="error")
+    parser.add_argument("--train-batch-size", type=int)
     parser.add_argument("--micro-batch-size", type=int, default=1)
     parser.add_argument("--lr", default="1e-5")
     parser.add_argument("--logger", default="console,wandb")
     parser.add_argument("--nnodes", type=int, default=1)
-    parser.add_argument("--nproc-per-node", type=int, default=64)
+    parser.add_argument("--nproc-per-node", type=int, default=4)
     parser.add_argument("--node-rank", type=int, default=0)
     parser.add_argument("--master-addr", default="127.0.0.1")
     parser.add_argument("--master-port", default="29500")
@@ -54,6 +56,15 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args()
+    if min(args.nnodes, args.nproc_per_node, args.micro_batch_size, args.total_epochs) < 1:
+        parser.error("node count, process count, micro batch size and epochs must be positive")
+    min_batch = args.nnodes * args.nproc_per_node * args.micro_batch_size
+    if args.train_batch_size is None:
+        args.train_batch_size = min_batch
+    if args.train_batch_size < 1 or args.train_batch_size % min_batch:
+        parser.error("train batch must be divisible by nodes * processes per node * micro batch")
+    if args.total_training_steps is not None and args.total_training_steps < 1:
+        parser.error("total-training-steps must be positive")
 
     # 读取 .env 中的 WANDB_API_KEY / WANDB_PROJECT / judge key 等环境变量。
     # SFT 本身不会调用 judge，但 W&B logger 需要这些环境变量。
@@ -88,12 +99,16 @@ def main() -> int:
         f"data.val_files={ROOT / args.val_file}",
         "data.messages_key=messages",
         "data.tools_key=tools",
+        "data.custom_cls.path=pkg://train.sft_dataset",
+        "data.custom_cls.name=ClaworksSFTDataset",
         "data.enable_thinking_key=enable_thinking",
         "data.enable_thinking_default=False",
+        "+data.apply_chat_template_kwargs.enable_thinking=False",
         "data.ignore_input_ids_mismatch=True",
         f"data.train_max_samples={args.train_max_samples}",
         f"data.val_max_samples={args.val_max_samples}",
         f"data.max_length={args.max_length}",
+        f"data.max_token_len_per_gpu={args.max_length * args.micro_batch_size}",
         f"data.truncation={args.truncation}",
         "data.pad_mode=no_padding",
         # 这里使用静态 batch，接线阶段更容易解释和排查 loss/token 数量。
@@ -104,7 +119,7 @@ def main() -> int:
         f"optim.lr={args.lr}",
         "engine=fsdp",
         # 8B 默认走 FSDP 分布式；offload 保留为稳妥默认值。
-        "engine.model_dtype=bfloat16",
+        f"engine.model_dtype={args.model_dtype}",
         "engine.param_offload=True",
         "engine.optimizer_offload=True",
         "engine.use_torch_compile=False",
@@ -117,8 +132,8 @@ def main() -> int:
         f"trainer.project_name={project}",
         f"trainer.experiment_name={args.experiment}",
         f"trainer.logger=[{args.logger}]",
-        "trainer.total_epochs=1",
-        f"trainer.total_training_steps={args.total_training_steps}",
+        f"trainer.total_epochs={args.total_epochs}",
+        f"trainer.total_training_steps={args.total_training_steps or 'null'}",
         f"trainer.test_freq={args.test_freq}",
         f"trainer.save_freq={args.save_freq}",
         f"trainer.n_gpus_per_node={args.nproc_per_node}",
@@ -147,7 +162,7 @@ def _check_loss_masks(args: argparse.Namespace) -> None:
     """
     from omegaconf import OmegaConf
     from verl.utils import hf_tokenizer
-    from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
+    from train.sft_dataset import ClaworksSFTDataset
 
     tokenizer = hf_tokenizer(str(ROOT / args.model))
     # 这份 config 和上面传给 verl.sft_trainer 的 data.* override 保持同口径。
@@ -157,6 +172,7 @@ def _check_loss_masks(args: argparse.Namespace) -> None:
             "tools_key": "tools",
             "enable_thinking_key": "enable_thinking",
             "enable_thinking_default": False,
+            "apply_chat_template_kwargs": {"enable_thinking": False},
             "ignore_input_ids_mismatch": True,
             "pad_mode": "no_padding",
             "truncation": args.truncation,
@@ -170,10 +186,15 @@ def _check_loss_masks(args: argparse.Namespace) -> None:
     ]
     for split, path, max_samples in checks:
         # 直接实例化 verl dataset，确保检查的是“verl 实际会训练的样本”，不是我们自己猜的格式。
-        dataset = MultiTurnSFTDataset(str(path), tokenizer, dataset_config, max_samples=max_samples)
+        dataset = ClaworksSFTDataset(str(path), tokenizer, dataset_config, max_samples=max_samples)
+        if len(dataset) < args.train_batch_size:
+            raise ValueError(f"{split} split has {len(dataset)} rows, too short for global batch {args.train_batch_size}")
+        steps = (len(dataset) // args.train_batch_size) * args.total_epochs
+        if split == "train" and args.total_training_steps and args.total_training_steps > steps:
+            raise ValueError("requested steps exceed the configured epochs, reduce --total-training-steps or use the default")
         loss_counts = [_loss_token_count(dataset[index]["loss_mask"]) for index in range(len(dataset))]
         loss_sum = sum(loss_counts)
-        if loss_sum <= 0:
+        if min(loss_counts) <= 0:
             raise RuntimeError(
                 f"{split} SFT loss_mask is empty after max_length={args.max_length}; "
                 "increase --max-length or choose shorter rows before launching verl."

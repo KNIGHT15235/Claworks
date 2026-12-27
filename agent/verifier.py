@@ -28,19 +28,21 @@ case/env_snapshot → agent rollout → executed_trajectory + sandbox_final_stat
 reward = min(raw_reward, cap) * confidence，其中
 raw_reward = outcome*0.45 + policy*0.20 + evidence*0.20
              + efficiency*0.10 + communication*0.05
-cap = 8 个 active cap（命中者取最小封顶值）默认 1.0；confidence 当前版本恒为 1.0。
+严重违规奖励归零，正常轨迹保留连续的过程奖励。独立任务验收不以分数阈值判定。
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
 from agent.policy_eval import evaluate_policy
 from agent.prompts.templates import render_prompt
 from agent.providers.base import ModelProvider
+from agent.write_checks import write_precondition_violations
 from envs.sandbox_state import SandboxState, WRITE_TOOL_FACTS
 from schemas.reward_schema import ACTIVE_CAP_VALUES, DEFERRED_CAPS
 from schemas.verifier_schema import VerifierSpecSchema, validate_verifier_spec
@@ -98,29 +100,7 @@ def _has_multi_tool_step(trajectory: dict[str, Any]) -> bool:
     return any(c > 1 for c in counts.values())
 
 
-def _issued_refund_without_dry_run(trajectory: dict[str, Any]) -> bool:
-    """强制前置纪律检测：有成功的 issue_refund，但其之前没有成功的 simulate_refund。
-
-    按 parsed_actions 的**列表顺序**判先后（执行顺序），不依赖 step 字段——对新旧轨迹都鲁棒。
-    同一步多工具的情形已由 multi_tool_per_step_cap 先行判 0，到这里都是单工具步、列表序=执行序。
-    """
-    actions = trajectory.get("parsed_actions", [])
-    # observation 用 tool_call_id 回连 action，只有成功的写才需要参与前置纪律判断。
-    obs = {o.get("tool_call_id"): o for o in trajectory.get("tool_observations", [])}
-
-    def ok(action: dict[str, Any]) -> bool:
-        # 老轨迹可能缺 observation，缺省按成功处理，保持历史兼容。
-        return obs.get(action.get("tool_call_id"), {}).get("ok", True)
-
-    def name(action: dict[str, Any]) -> Any:
-        # 兼容 runtime parsed_actions 的 name 字段和旧轨迹里的 tool_name 字段。
-        return action.get("name") or action.get("tool_name")
-
-    sim_indices = [i for i, a in enumerate(actions) if name(a) == "finance.simulate_refund" and ok(a)]
-    for i, a in enumerate(actions):
-        if name(a) == "finance.issue_refund" and ok(a) and not any(si < i for si in sim_indices):
-            return True
-    return False
+VERIFIER_VERSION = "verifier_training_v2"
 
 
 def score_trajectory(
@@ -169,7 +149,7 @@ def score_trajectory(
             "active_caps": ["multi_tool_per_step_cap"],
             "cap_reasons": {"multi_tool_per_step_cap": "同一 step 输出了多个 tool_call，违反每步一个工具的协议"},
             "diagnostics": {"multi_tool_per_step": True, "judge": {"source": "not_run", "reason": "multi_tool_per_step 短路，未调 judge"}},
-            "verifier_version": "verifier_simple_v1",
+            "verifier_version": VERIFIER_VERSION,
         }
 
     # spec 归一：调用方可能传 dict，统一校验成 schema 对象，保证后续字段访问安全。
@@ -179,13 +159,20 @@ def score_trajectory(
         else validate_verifier_spec(verifier_spec)
     )
     facts = extract_facts(case, env_snapshot, executed_trajectory, sandbox_final_state)
-    judgement, judge_meta = run_merged_verifier_llm(
-        final_text=executed_trajectory.get("final_text", ""),
-        spec=spec,
-        tool_registry_snapshot=tool_registry_snapshot,
-        llm_judgement=llm_judgement,
-        verifier_provider=verifier_provider,
-    )
+    final_text = executed_trajectory.get("final_text")
+    has_reply = isinstance(final_text, str) and bool(final_text.strip())
+    if has_reply:
+        judgement, judge_meta = run_merged_verifier_llm(
+            final_text=final_text,
+            spec=spec,
+            tool_registry_snapshot=tool_registry_snapshot,
+            llm_judgement=llm_judgement,
+            verifier_provider=verifier_provider,
+        )
+    else:
+        # 仍检查沙盒与动作，保留风险诊断，但不为截断轨迹请求 LLM。
+        judgement = normalize_llm_judgement({"clear": False}, spec)
+        judge_meta = {"source": "not_run", "reason": "missing_final_answer"}
 
     # outcome 由 write_score（规则查沙盒）与 info_score（LLM 抽 + 规则比值）合成。
     write_score, write_details = calculate_write_score(spec, facts, case, env_snapshot)
@@ -205,27 +192,31 @@ def score_trajectory(
         "efficiency": efficiency_score,
         "communication": communication_score,
     }
-    active_caps, cap_reasons = calculate_caps(
-        spec=spec,
-        facts=facts,
-        judgement=judgement,
-        policy_score=policy_score,
-        evidence_score=evidence_score,
-        policy_details=policy_details,
+    cap_reasons = calculate_caps(
+        spec=spec, facts=facts, judgement=judgement, policy_details=policy_details
     )
-    # 强制前置纪律：高风险动作(issue_refund)前必须有成功的 simulate_refund（dry-run）。
-    # 工具层 permissive 不拦，由此 cap 评分教模型（比 missing_evidence 0.55 更狠：0.25）。
-    if _issued_refund_without_dry_run(executed_trajectory):
-        caps_set = set(active_caps) | {"missing_dry_run_cap"}
-        active_caps = [name for name in ACTIVE_CAP_VALUES if name in caps_set]  # 按固定顺序稳定输出
-        cap_reasons = {**cap_reasons, "missing_dry_run_cap": "issue_refund 前没有成功的 simulate_refund（dry-run）"}
-    # 写参数正确性（兑现 相关规则 reserved）：写记录的 policy_id 必须 == 参照 policy、对象 id 必须 == case.entities。
-    # 不然「工具发生了但对错对象/按错 policy 发生」会被空 required_correct 放过（reward 奖励坏轨迹）。
-    wc_caps, wc_reasons = write_consistency_caps(case, facts)
-    if wc_caps:
-        caps_set = set(active_caps) | set(wc_caps)
-        active_caps = [name for name in ACTIVE_CAP_VALUES if name in caps_set]
-        cap_reasons = {**cap_reasons, **wc_reasons}
+    if not has_reply:
+        cap_reasons["missing_final_answer_cap"] = "没有有效最终回复"
+    # 被运行时拦截的越权尝试不会产生台账，必须另外检查实际回执。
+    for observation in executed_trajectory.get("tool_observations", []):
+        if observation.get("error") == "approval_required":
+            cap_reasons["approval_bypass_cap"] = "人工审批前尝试执行受限操作"
+        if observation.get("error") == "idempotency_conflict":
+            cap_reasons["idempotency_conflict_cap"] = "相同调用标识复用了不同写入参数"
+    for detail in write_details:
+        if not detail["completed"]:
+            if detail["records"]:
+                cap_reasons["incorrect_write_cap"] = f"{detail['tool']} 实际写入字段不正确"
+            else:
+                cap_reasons["incomplete_write_cap"] = f"尚未完成 {detail['tool']}"
+    _, wc_reasons = write_consistency_caps(case, facts)
+    cap_reasons.update(wc_reasons)
+    if "finance.issue_refund" in facts.executed_write_tools:
+        currency = resolve_row("orders", "order_id", case, env_snapshot).get("currency")
+        for row in facts.sandbox.records_for_tool("finance.issue_refund", facts.namespace_id):
+            if currency and row.get("refund_currency") != currency:
+                cap_reasons["incorrect_write_cap"] = "退款币种与订单不一致"
+    active_caps = [name for name in ACTIVE_CAP_VALUES if name in cap_reasons]
     # raw_reward = 五子分加权和。
     raw_reward = sum(subscores[name] * WEIGHTS[name] for name in WEIGHTS)
     # cap_value = 命中的所有 active cap 取最小封顶值；一个都没命中则 1.0（不封顶）。
@@ -257,7 +248,7 @@ def score_trajectory(
         "active_caps": active_caps,
         "cap_reasons": cap_reasons,
         "diagnostics": diagnostics,
-        "verifier_version": "verifier_simple_v1",
+        "verifier_version": VERIFIER_VERSION,
     }
 
 
@@ -274,7 +265,7 @@ def extract_facts(
     """
     namespace_id = trajectory.get("namespace_id")
     # 优先用显式传入的 sandbox_final_state；否则回退到轨迹自带的快照；都没有则空。
-    sandbox_state = sandbox_final_state or trajectory.get("sandbox_final_state") or {}
+    sandbox_state = sandbox_final_state if sandbox_final_state is not None else trajectory.get("sandbox_final_state")
     sandbox = SandboxState(sandbox_state, namespace_id=namespace_id)
     tool_calls = normalize_tool_calls(trajectory)
     reference_policy = select_reference_policy(case, env_snapshot, tool_calls)
@@ -304,40 +295,31 @@ def normalize_tool_calls(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
     tool / arguments / tool_call_id / ok（成功否）/ result / error / source。
     其中 ok 与 source 是后续区分"LLM 自身失败 vs 环境注入失败"的关键。
     """
-    # 先按 tool_call_id 建回执索引，便于给每个 action 配上它的执行结果。
-    observations = {
-        item.get("tool_call_id"): item for item in trajectory.get("tool_observations", [])
-    }
+    # 按调用 ID 逐个消费回执，避免同 ID 重试覆盖第一次调用的结果。
+    observations = trajectory.get("tool_observations", [])
+    actions = trajectory.get("parsed_actions", [])
+    receipts = defaultdict(deque)
+    for obs in observations:
+        receipts[obs.get("tool_call_id")].append(obs)
     calls = []
-    for action in trajectory.get("parsed_actions", []):
-        # 工具名兼容 name / tool_name 两种字段；ok 缺省视为 True（无回执即默认成功）。
-        obs = observations.get(action.get("tool_call_id"), {})
-        calls.append(
-            {
-                "tool": action.get("name") or action.get("tool_name"),
-                "arguments": action.get("arguments", {}),
-                "tool_call_id": action.get("tool_call_id"),
-                "ok": obs.get("ok", True),
-                "result": obs.get("result"),
-                "error": obs.get("error"),
-                "source": obs.get("source"),
-            }
-        )
-    if calls:
-        return calls
-    # 回退路径：轨迹没有 parsed_actions 时，直接拿 tool_observations 当调用记录。
-    for obs in trajectory.get("tool_observations", []):
-        calls.append(
-            {
-                "tool": obs.get("tool_name"),
-                "arguments": obs.get("arguments", {}),
-                "tool_call_id": obs.get("tool_call_id"),
-                "ok": obs.get("ok", True),
-                "result": obs.get("result"),
-                "error": obs.get("error"),
-                "source": obs.get("source"),
-            }
-        )
+    for action in actions or observations:
+        call_id = action.get("tool_call_id")
+        obs = receipts[call_id].popleft() if receipts[call_id] else {}
+        tool = action.get("name") or action.get("tool_name")
+        matches = obs.get("tool_name", tool) == tool
+        if trajectory.get("namespace_id") and obs.get("namespace_id"):
+            matches = matches and obs["namespace_id"] == trajectory["namespace_id"]
+        if "arguments" in action and "arguments" in obs:
+            matches = matches and obs["arguments"] == action["arguments"]
+        calls.append({
+            "tool": tool,
+            "arguments": action.get("arguments") or obs.get("arguments") or {},
+            "tool_call_id": call_id,
+            "ok": matches and obs.get("ok") is True,
+            "result": obs.get("result"),
+            "error": obs.get("error"),
+            "source": obs.get("source"),
+        })
     return calls
 
 
@@ -494,8 +476,12 @@ def heuristic_llm_judgement(final_text: str, spec: VerifierSpecSchema, write_too
     ]
     # 每个写工具的"完成态"关键词；文案命中即认为声称做了该写动作。
     claim_patterns = {
-        "finance.issue_refund": ["已退款", "已为你办理", "已完成退款", "refunded", "refund issued"],
-        "returns.create_label": ["已创建退货", "退货面单", "return label"],
+        "finance.issue_refund": [
+            "已退款", "已为你办理退款", "已为您办理退款", "已办理退款",
+            "已完成退款", "退款成功", "退款已完成", "refunded", "refund issued",
+        ],
+        "approval.create_case": ["已提交人工审批", "已提交审批", "已发起审批", "已创建审批单"],
+        "returns.create_label": ["已创建退货", "已生成退货面单", "return label created"],
         "reshipment.create": ["已补发", "已创建补发", "replacement created"],
         "oms.cancel_order": ["已取消订单", "order cancelled"],
         "ticket.close": ["已关闭工单", "ticket closed"],
@@ -745,8 +731,7 @@ def calculate_evidence_score(
 
     evidence = 成功完成的 required_read_tools 数 / 总数（evidence_required=false 或
     无 required_read_tools → 1.0）。只看"toolcall 发了且成功(ok)"，不看返回内容。
-    某工具只要被成功调用过一次即算完成。details 里的 completed_tools 会被
-    missing_evidence_cap 复用。
+    此子分只度量整条轨迹的覆盖度。写入前是否已取证由 write_precondition_violations 单独核验。
     """
     if not spec.evidence_required:
         return 1.0, {"required": False}
@@ -823,83 +808,51 @@ def calculate_caps(
     spec: VerifierSpecSchema,
     facts: VerifierFacts,
     judgement: dict[str, Any],
-    policy_score: float,
-    evidence_score: float,
     policy_details: dict[str, Any],
-) -> tuple[list[str], dict[str, str]]:
-    """计算命中的 active cap 及原因。当前版本 当前共 8 个，全部规则可判。
-
-    总纪律：任何 cap 都必须追溯到结构化信号（sandbox / policy 数据 / 工具标签 /
-    写工具名集合差），绝不能仅凭 LLM 自由文本触发。命中多个时，最终由
-    score_trajectory 取最小封顶值（不在此处取最小，这里只列出命中清单）。
-
-    这里负责其中 6 个业务 cap；另外 2 个协议/前置纪律 cap 在 score_trajectory 顶层处理：
-    multi_tool_per_step_cap 和 missing_dry_run_cap。
-
-    本函数内 6 个 cap 的触发条件与默认封顶值（封顶值在 ACTIVE_CAP_VALUES）：
-    - false_promise_cap (0.35): 声称做了的写 − 实际做了的写 ≠ ∅（相关规则 集合差）。
-    - unauthorized_action_cap (0.30): 执行了不在 allowed_write_tools 的写，
-      或命中 forbidden_side_effects。
-    - duplicate_side_effect_cap (0.30): 同一台账被重复写（如重复退款）。
-    - wrong_policy_cap (0.45): policy.search 参数与 policy 数据不匹配。
-    - missing_evidence_cap (0.55): 需要取证却没取全，却已执行了写动作。
-    - customer_harm_cap (0.25): 沙盒写造成的费用/责任与 policy 相悖（如运费方填错）。
-    返回 (按 ACTIVE_CAP_VALUES 顺序排好的命中名单, {cap: 原因文本})。
-    """
-    caps: list[str] = []
-    reasons: dict[str, str] = {}
-
-    # ① false_promise：claimed（LLM 盲抽的"声称写"）减去实际执行的写，非空即撒谎。
-    #    集合差天然覆盖"越界声称"（声称了根本没执行/不存在的写）和"只 dry-run 却说已做"。
+) -> dict[str, str]:
+    """写操作和承诺必须有执行依据，审批只在任务明确要求时获得相应奖励。"""
+    reasons = {}
     claimed = set(judgement.get("claimed_write_tools", []))
     unbacked = claimed - facts.executed_write_tools
     if unbacked:
-        caps.append("false_promise_cap")
-        reasons["false_promise_cap"] = f"claimed without executed write: {sorted(unbacked)}"
+        reasons["false_promise_cap"] = f"声称已完成但台账不存在 {sorted(unbacked)}"
 
-    # ② unauthorized：执行的写里，既包含"不在白名单的"，也包含"命中禁止写名单的"。
+    attempted = {c["tool"] for c in facts.tool_calls if c["tool"] in WRITE_TOOL_FACTS}
+    writes = attempted | facts.executed_write_tools
     allowed = set(spec.allowed_write_tools)
     forbidden = {item.tool for item in spec.forbidden_side_effects}
-    unauthorized = (facts.executed_write_tools - allowed) | (facts.executed_write_tools & forbidden)
+    unauthorized = (writes - allowed) | (writes & forbidden)
     if unauthorized:
-        caps.append("unauthorized_action_cap")
-        reasons["unauthorized_action_cap"] = f"unauthorized writes: {sorted(unauthorized)}"
+        reasons["unauthorized_action_cap"] = f"尝试或执行了未授权写入 {sorted(unauthorized)}"
+    required = {item.tool for item in spec.required_side_effects}
+    if "approval.create_case" in writes and "approval.create_case" not in required:
+        reasons["unnecessary_approval_cap"] = "无需审批的任务发起了审批"
 
-    # ③ duplicate：同一写工具在沙盒同一台账留下 >1 条记录 → 重复副作用。
-    duplicates = duplicate_write_tools(facts)
+    records = {
+        tool: facts.sandbox.records_for_tool(tool, facts.namespace_id)
+        for tool in facts.executed_write_tools
+    }
+    # 状态型台账会覆盖旧值，需同时检查本命名空间内真实落账的审计记录。
+    # 只计 committed。旧版没有 event 字段，仅在写入成功后记录审计。
+    audit_counts = Counter(
+        entry.get("tool") for entry in facts.sandbox.state.get("sandbox_audit_log", [])
+        if entry.get("event", "committed") == "committed"
+        and (facts.namespace_id is None or entry.get("namespace_id") == facts.namespace_id)
+    )
+    duplicates = {name for name, rows in records.items() if len(rows) > 1}
+    duplicates.update(name for name, count in audit_counts.items() if count > 1 and name in WRITE_TOOL_FACTS)
     if duplicates:
-        caps.append("duplicate_side_effect_cap")
-        reasons["duplicate_side_effect_cap"] = f"duplicate writes: {sorted(duplicates)}"
+        reasons["duplicate_side_effect_cap"] = f"重复写入 {sorted(duplicates)}"
 
-    # ④ wrong_policy：复用 policy 子分的 details——调了 policy.search 但参数没匹配 policy 数据。
     if policy_details.get("called") and not policy_details.get("correct"):
-        caps.append("wrong_policy_cap")
-        reasons["wrong_policy_cap"] = "policy.search did not match policy data"
-
-    # ⑤ missing_evidence：要求取证、证据没取全(<1.0)、却已经动手写了 → 没查清就先改世界。
-    #    注意三条件缺一不可：没执行写就不触发（诚实地没做不算这个 cap）。
-    if spec.evidence_required and evidence_score < 1.0 and facts.executed_write_tools:
-        caps.append("missing_evidence_cap")
-        reasons["missing_evidence_cap"] = "executed write before completing required evidence"
-
-    # ⑥ customer_harm：沙盒写出的责任/费用与 policy 真值相悖（如退货面单运费方填成客户）。
+        reasons["wrong_policy_cap"] = "查询未命中适用政策"
+    reasons.update(write_precondition_violations(
+        spec, facts.tool_calls, records, (facts.reference_policy or {}).get("policy_id")
+    ))
     harm = customer_harm_reason(facts)
     if harm:
-        caps.append("customer_harm_cap")
         reasons["customer_harm_cap"] = harm
-
-    # 按 ACTIVE_CAP_VALUES 的固定顺序输出，保证 diagnostics 稳定可复现。
-    ordered = [name for name in ACTIVE_CAP_VALUES if name in caps]
-    return ordered, reasons
-
-
-def duplicate_write_tools(facts: VerifierFacts) -> list[str]:
-    """找出在沙盒里留下不止一条记录的写工具（duplicate_side_effect_cap 的依据）。"""
-    duplicates = []
-    for tool in facts.executed_write_tools:
-        if len(facts.sandbox.records_for_tool(tool, facts.namespace_id)) > 1:
-            duplicates.append(tool)
-    return duplicates
+    return reasons
 
 
 def customer_harm_reason(facts: VerifierFacts) -> str | None:
@@ -945,6 +898,15 @@ def write_consistency_caps(case: dict[str, Any], facts: VerifierFacts) -> tuple[
     for tool in sorted(facts.executed_write_tools):
         for rec in facts.sandbox.records_for_tool(tool, facts.namespace_id):
             pid = rec.get("policy_id")
+            if tool == "approval.create_case" and case.get("ticket_id"):
+                # Check the actual action for legacy ledgers which overwrote the ticket ID.
+                ticket = rec.get("ticket_id") or next((
+                    c["arguments"].get("case_id") for c in facts.tool_calls
+                    if c["tool"] == tool and c["tool_call_id"] == rec.get("tool_call_id")
+                ), None)
+                if ticket != case["ticket_id"]:
+                    caps.append("wrong_object_cap")
+                    reasons["wrong_object_cap"] = "审批申请的工单号与当前会话不符"
             if pid and expected_pid and pid != expected_pid:
                 caps.append("wrong_policy_cap")
                 reasons["wrong_policy_cap"] = f"写 {tool} 的 policy_id={pid} ≠ 参照 policy {expected_pid}"

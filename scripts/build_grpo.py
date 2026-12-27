@@ -23,7 +23,7 @@ def main() -> int:
     # batch 是已生成的 case/env/gold/verifier 四件套目录。
     parser.add_argument("--batch", default="data/batches/rl")
     # out 是 RL prompt parquet 输出目录，不覆盖原始数据。
-    parser.add_argument("--out", default="data/rl/stage5")
+    parser.add_argument("--out", default="data/rl/v2")
     # rollout-root 会写进每条 row.extra_info，AgentLoop 用它决定 trajectory/score 落盘位置。
     parser.add_argument("--rollout-root", default="data/rollouts_verl")
     parser.add_argument("--val-every", type=int, default=10)

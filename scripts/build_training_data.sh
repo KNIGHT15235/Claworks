@@ -13,25 +13,22 @@ fi
 
 export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
 
+"$PYTHON" -m train.tasks --root data/batches
+
 "$PYTHON" scripts/build_sft.py \
   --batch data/batches/sft \
-  --out data/sft/stage5 \
+  --out data/sft/v2 \
   --val-every 10
 
 "$PYTHON" scripts/build_grpo.py \
   --batch data/batches/rl \
-  --out data/rl/stage5 \
+  --out data/rl/v2 \
   --rollout-root data/rollouts_verl \
-  --val-every 2274
-
-"$PYTHON" scripts/build_grpo.py \
-  --batch data/batches/eval \
-  --out data/rl/eval \
-  --rollout-root data/rollouts_verl \
-  --val-every 305
+  --val-every 10
 
 echo "[data] generated:"
-echo "  data/sft/stage5/train.parquet"
-echo "  data/sft/stage5/val.parquet"
-echo "  data/rl/stage5/train.parquet"
-echo "  data/rl/eval/train.parquet"
+echo "  data/sft/v2/train.parquet"
+echo "  data/sft/v2/val.parquet"
+echo "  data/rl/v2/train.parquet"
+echo "  data/rl/v2/val.parquet"
+echo "  held-out evaluation uses data/batches/eval/manifest.json directly"

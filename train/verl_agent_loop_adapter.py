@@ -11,7 +11,9 @@ artifact persistence.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import os
 from typing import Any
 from uuid import uuid4
@@ -20,6 +22,7 @@ from agent.observations import project_observation_for_model
 from agent.prompts.templates import PROMPT_TEMPLATE_VERSION, prompt_hash, render_prompt, stable_hash
 from agent.rollout_store import make_run_id
 from agent.runtime import parse_tool_calls, strip_reasoning_blocks
+from agent.task_policy import hold_sensitive_writes
 from agent.trajectory import Trajectory
 from envs.namespace import build_namespace_id
 from envs.sandbox_state import SandboxState
@@ -42,7 +45,7 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # ToolFactory/Schema 在 worker 初始化时构造一次，避免每条 rollout 反复 import 全部工具。
+        # 每个 AgentLoop 实例使用一份固定的工具协议。
         self.tool_factory = ToolFactory()
         self.tool_schemas = self.tool_factory.tool_schemas()
         # tool_schema_hash 写入 trajectory，用于排查 rollout 期间工具协议是否变过。
@@ -61,8 +64,12 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
         # raw_prompt 是首轮 system/user messages；extra_info 里放 case/env/verifier 文件路径。
         messages = [dict(message) for message in kwargs["raw_prompt"]]
         extra_info = dict(kwargs.get("extra_info") or {})
+        group_uid = kwargs.get("uid")
+        extra_info["group_uid"] = str(group_uid) if group_uid is not None else None
+        extra_info["group_size"] = getattr(getattr(self, "rollout_config", None), "n", None)
         case = _read_json(extra_info["case_path"])
         env_snapshot = _read_json(extra_info["env_snapshot_path"])
+        approval_required = hold_sensitive_writes(case, env_snapshot, _read_json(extra_info["verifier_spec_path"]))
         case_id = extra_info.get("case_id") or case["case_id"]
         # 同一个 case 会采样 rollout_n 条。这里给每条 rollout 加 uuid 后缀，保证 sandbox namespace 唯一。
         rollout_id = f"rollout_{extra_info.get('index', 0):04d}_{uuid4().hex[:8]}"
@@ -79,6 +86,7 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
             prompt_template_version=PROMPT_TEMPLATE_VERSION,
             prompt_hash=phash,
             tool_schema_hash=self.tool_schema_hash,
+            model_metadata={"initial_checkpoint": str(self.config.actor_rollout_ref.model.path)},
         )
 
         # 多模态接口保持兼容；当前售后文本 case 通常没有图片/音频/视频。
@@ -101,7 +109,7 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
         response_ids: list[int] = []
         # response_mask=1 表示模型生成 token，要参与 logprob/训练；tool observation 等非模型 token 标 0。
         response_mask: list[int] = []
-        response_logprobs: list[float] = []
+        response_logprobs: list[float] | None = [] if sampling_params.get("logprobs") else None
         # token_trace 是本项目额外落盘的审计结构：能看每段 token 属于 prompt/model/tool/feedback。
         token_trace = {
             "prompt_ids": list(prompt_ids),
@@ -113,6 +121,7 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
         assistant_turns = 0
         user_turns = 0
         routed_experts = None
+        termination = "turn_limit"
 
         while len(response_mask) < self.response_length:
             # verl multi_turn 的硬上限保护，避免模型无限工具循环。
@@ -132,18 +141,28 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
                 }
             )
 
+            # vLLM 只知道上下文总长；短首轮 prompt 空出的空间不能借给 response。
+            remaining = self.response_length - len(response_ids)
+            params = dict(sampling_params)
+            requested = params.pop("max_new_tokens", remaining)
+            max_tokens = min(params.get("max_tokens", requested), remaining)
+            params["max_tokens"] = max_tokens
             with simple_timer("generate_sequences", metrics):
                 # 关键生成调用：token 仍由 verl/vLLM server_manager 产生，不是旁路调用外部模型。
                 output: TokenOutput = await self.server_manager.generate(
                     request_id=request_id,
                     prompt_ids=all_token_ids,
-                    sampling_params=sampling_params,
+                    sampling_params=params,
                     image_data=images,
                     video_data=videos,
                     audio_data=audios,
                     mm_processor_kwargs=mm_processor_kwargs,
                 )
             assistant_turns += 1
+            version = (output.extra_fields or {}).get("global_steps")
+            if version is not None:
+                if trajectory.model_metadata.setdefault("global_step", version) != version:
+                    raise RuntimeError("policy version changed during a multi-turn rollout")
             # num_preempted/routed_experts 是 verl/vLLM 的性能诊断信息，透传到 metrics/AgentLoopOutput。
             if metrics.get("num_preempted") is None:
                 metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
@@ -154,14 +173,22 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
 
             # generated_ids 是本轮 assistant 生成的 token；raw_text 保留 special token，clean_text 去掉 special token。
             generated_ids = list(output.token_ids)
+            if not generated_ids or output.stop_reason in {"abort", "aborted"}:
+                raise RuntimeError("rollout generation aborted or returned no tokens")
+            if len(generated_ids) > max_tokens:
+                raise ValueError("generator exceeded the response token budget")
+            if response_logprobs is not None:
+                if output.log_probs is None or len(output.log_probs) != len(generated_ids):
+                    raise ValueError("rollout log_probs must match each generated token")
+                if not all(math.isfinite(value) for value in output.log_probs):
+                    raise ValueError("non-finite rollout log_probs")
+                response_logprobs.extend(output.log_probs)
             raw_text = self.tokenizer.decode(generated_ids, skip_special_tokens=False)
             clean_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
             # 模型生成 token 进入 response_ids，mask 标 1，训练会对这些 token 计算 logprob/优势。
             all_token_ids.extend(generated_ids)
             response_ids.extend(generated_ids)
             response_mask.extend([1] * len(generated_ids))
-            if output.log_probs:
-                response_logprobs.extend(output.log_probs)
             token_trace["segments"].append(
                 {
                     "type": "model",
@@ -183,6 +210,13 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
                     "extra_fields": output.extra_fields,
                 }
             )
+
+            # 随包 vLLM 将 length 和 stop 都标为 completed。打满预算且无终止 token
+            # 时保留生成段用于训练，但禁止把可能被截断的动作执行或认作最终回复。
+            hit_limit = len(generated_ids) == max_tokens
+            if output.stop_reason == "length" or (hit_limit and generated_ids[-1] != self.tokenizer.eos_token_id):
+                termination = "generation_truncated"
+                break
 
             # 本项目工具协议：从模型文本里解析 <tool_call> JSON。原生 provider tool_calls 在 verl path 不走这里。
             tool_calls, parse_error = parse_tool_calls(raw_text)
@@ -210,12 +244,16 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
                     segment_type="parse_error_feedback",
                     step=assistant_turns,
                 )
-                user_turns += 1 if feedback_ids else 0
+                if not feedback_ids:
+                    termination = "feedback_overflow"
+                    break
+                user_turns += 1
                 continue
 
             if not tool_calls:
                 # 没有 tool_call 且没有 parse_error：认为模型给出了最终客户回复，结束 multi-turn loop。
                 trajectory.final_text = strip_reasoning_blocks(clean_text).strip()
+                termination = "final" if trajectory.final_text else "empty_final"
                 break
 
             trajectory.raw_model_outputs[-1]["tool_calls"] = tool_calls
@@ -243,6 +281,7 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
                         "rollout_id": rollout_id,
                         "namespace_id": namespace_id,
                         "tool_call_id": tool_call_id,
+                        "approval_required": approval_required,
                     },
                 )
                 trajectory.tool_observations.append(observation)
@@ -275,20 +314,31 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
                     segment_type="tool_observation",
                     step=assistant_turns,
                 )
-            user_turns += 1 if tool_ids else 0
+            if not tool_ids:
+                termination = "observation_overflow"
+                break
+            user_turns += 1
 
         # loop 结束后，sandbox_final_state 是 verifier 判断写动作是否真实发生的事实来源。
         trajectory.sandbox_final_state = sandbox.export()
-        token_trace["response_mask"] = response_mask[: self.response_length]
-        token_trace["response_token_count"] = len(response_ids[: self.response_length])
-        # score_and_persist_rollout 会调用 verifier/LLM judge，并把 trajectory、score、token_trace 全部落盘。
-        score, artifact_dir = score_and_persist_rollout(
-            trajectory=trajectory.to_dict() | {"token_trace": token_trace},
-            extra_info=extra_info,
-            token_trace=token_trace,
-            overwrite=True,
-        )
-        flags = rollout_metric_flags(trajectory.to_dict(), score)
+        if not 0 < len(response_ids) == len(response_mask) <= self.response_length:
+            raise ValueError("misaligned rollout token IDs and response mask")
+        if response_logprobs is not None and len(response_logprobs) != len(response_ids):
+            raise ValueError("misaligned rollout log_probs")
+        token_trace["termination"] = termination
+        token_trace["response_mask"] = response_mask
+        token_trace["response_token_count"] = len(response_ids)
+        # 外部 judge 和文件写入是同步操作，避免阻塞同一 worker 的其他采样协程。
+        record = trajectory.to_dict()
+        with simple_timer("compute_score", metrics):
+            score, artifact_dir = await asyncio.to_thread(
+                score_and_persist_rollout,
+                trajectory=record,
+                extra_info=extra_info,
+                token_trace=token_trace,
+                overwrite=False,
+            )
+        flags = rollout_metric_flags(record, score)
         # reward_extra_info 必须保持 numpy-stackable；复杂结构放 artifact 文件里。
         reward_extra_info = _reward_extra_info_for_verl(score=score, flags=flags, artifact_dir=str(artifact_dir))
         metrics.update(
@@ -303,9 +353,9 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
         # AgentLoopOutput 是 verl 训练侧真正消费的对象：response token、mask、reward、metrics 都从这里返回。
         output = AgentLoopOutput(
             prompt_ids=prompt_ids,
-            response_ids=response_ids[: self.response_length],
-            response_mask=response_mask[: self.response_length],
-            response_logprobs=response_logprobs[: self.response_length] if response_logprobs else None,
+            response_ids=response_ids,
+            response_mask=response_mask,
+            response_logprobs=response_logprobs,
             routed_experts=(
                 routed_experts[: len(prompt_ids) + self.response_length]
                 if routed_experts is not None
@@ -334,7 +384,7 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
         all_token_ids: list[int],
         response_ids: list[int],
         response_mask: list[int],
-        response_logprobs: list[float],
+        response_logprobs: list[float] | None,
         token_trace: dict[str, Any],
         *,
         segment_type: str,
@@ -349,16 +399,17 @@ class IndustrialPosttrainAgentLoop(AgentLoopBase):
 
         if not add_messages:
             return []
-        messages.extend(add_messages)
         # remove_system_prompt=True 表示这里只渲染新增消息，不重复首轮 system prompt。
         token_ids = await self.apply_chat_template(add_messages, remove_system_prompt=True)
         remaining = self.response_length - len(response_mask)
-        # response_length 是 verl 的硬预算；非模型消息也会占上下文窗口，因此同样要裁剪。
-        token_ids = token_ids[:remaining]
+        # 只回填完整观测，并为下一轮至少保留一个 token，绝不回填半段 JSON。
+        if not token_ids or len(token_ids) >= remaining:
+            return []
+        messages.extend(add_messages)
         all_token_ids.extend(token_ids)
         response_ids.extend(token_ids)
         response_mask.extend([0] * len(token_ids))
-        if response_logprobs:
+        if response_logprobs is not None:
             response_logprobs.extend([0.0] * len(token_ids))
         token_trace["segments"].append(
             {
@@ -393,6 +444,7 @@ def _reward_extra_info_for_verl(*, score: dict[str, Any], flags: dict[str, Any],
         "parse_error": int(bool(flags.get("parse_error"))),
         "tool_error_llm": int(flags.get("tool_error_llm") or 0),
         "max_step_hit": int(bool(flags.get("max_step_hit"))),
+        "response_truncated": int(bool(flags.get("response_truncated"))),
         "num_actions": int(flags.get("num_actions") or 0),
         "num_tool_errors": int(flags.get("num_tool_errors") or 0),
     }

@@ -8,6 +8,8 @@ case/env/verifier/gold 已经由上游 build 流程校验过，这里只把 gold
 
 from __future__ import annotations
 
+from train.tasks import case_split
+
 import json
 from dataclasses import dataclass
 from hashlib import sha256
@@ -21,7 +23,7 @@ from envs.toolfactory import ToolFactory
 
 
 DEFAULT_BATCH_DIR = Path("data/batches/sft")
-DEFAULT_OUT_DIR = Path("data/sft/stage5")
+DEFAULT_OUT_DIR = Path("data/sft/v2")
 
 
 @dataclass(frozen=True)
@@ -63,8 +65,7 @@ def build_sft_dataset(
 
     rows: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
-        # 简单确定性 split：第 0、10、20... 条进 val，其余进 train。
-        split = "val" if index % val_every == 0 else "train"
+        split = case_split(entry["case_id"], val_every)
         row = _build_row(batch_dir=batch_dir, entry=entry, tools=tool_schemas, split=split, index=index)
         rows.append(row)
 
@@ -96,6 +97,7 @@ def build_sft_dataset(
         "train_count": len(train_rows),
         "val_count": len(val_rows),
         "val_every": val_every,
+        "split_method": "case_id_sha256_prefix16_mod",
         "columns": sorted(rows[0].keys()) if rows else [],
         "parquet": {
             "train": _portable_path(train_path),
@@ -107,7 +109,7 @@ def build_sft_dataset(
             "val": _portable_path(val_jsonl_path),
         },
         "verl_dataset": {
-            "class": "verl.utils.dataset.multiturn_sft_dataset.MultiTurnSFTDataset",
+            "class": "train.sft_dataset.ClaworksSFTDataset",
             "messages_key": "messages",
             "tools_key": "tools",
             "enable_thinking_key": "enable_thinking",
@@ -271,6 +273,6 @@ def _portable_path(path: Path) -> str:
     """Return a package-relative path when possible."""
 
     try:
-        return str(path.resolve().relative_to(Path.cwd().resolve()))
+        return path.resolve().relative_to(Path(__file__).resolve().parents[1]).as_posix()
     except ValueError:
-        return str(path)
+        return path.as_posix()

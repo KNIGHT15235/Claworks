@@ -3,11 +3,13 @@
 
 GRPO parquet 是 prompt-only：
 - ``prompt`` 给 verl/vLLM 做首轮生成。
-- ``extra_info`` 保存 case/env/verifier/gold 的文件路径和 rollout 落盘目录。
-- gold 只作为审计/对照路径保存，不作为训练 target；reward 来自在线 rollout 后的 verifier。
+- ``extra_info`` 保存 case/env/verifier 的文件路径和 rollout 落盘目录。
+- 不读取或传递示范轨迹，reward 来自在线 rollout 后的 verifier。
 """
 
 from __future__ import annotations
+
+from train.tasks import case_split
 
 import json
 from dataclasses import dataclass
@@ -20,7 +22,7 @@ from agent.runtime import _case_context
 
 
 DEFAULT_BATCH_DIR = Path("data/batches/rl")
-DEFAULT_OUT_DIR = Path("data/rl/stage5")
+DEFAULT_OUT_DIR = Path("data/rl/v2")
 DEFAULT_ROLLOUT_ROOT = Path("data/rollouts_verl")
 
 
@@ -58,7 +60,7 @@ def build_grpo_dataset(
 
     rows: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
-        split = "val" if index % val_every == 0 else "train"
+        split = case_split(entry["case_id"], val_every)
         rows.append(
             _build_row(
                 batch_dir=batch_dir,
@@ -99,6 +101,7 @@ def build_grpo_dataset(
         "train_count": len(train_rows),
         "val_count": len(val_rows),
         "val_every": val_every,
+        "split_method": "case_id_sha256_prefix16_mod",
         "columns": sorted(rows[0].keys()) if rows else [],
         "parquet": {
             "train": _portable_path(train_path),
@@ -165,7 +168,6 @@ def _build_row(
         "case_path": _portable_path(batch_dir / files["case"]),
         "env_snapshot_path": _portable_path(batch_dir / files["env_snapshot"]),
         "verifier_spec_path": _portable_path(batch_dir / files["verifier_spec"]),
-        "gold_path": _portable_path(batch_dir / files["gold"]),
         "rollout_artifact_root": _portable_path(rollout_root),
         "need_tools_kwargs": False,
         "routing_bucket": classification.get("routing_bucket"),
@@ -175,7 +177,6 @@ def _build_row(
         "secondary_intent": metadata.get("secondary_intent"),
         "composition": metadata.get("composition"),
         "difficulty": metadata.get("difficulty") or entry.get("difficulty"),
-        "gold_reward": entry.get("gold_reward"),
         "prompt_trace_hash": _stable_hash(prompt),
     }
     return {
@@ -185,7 +186,7 @@ def _build_row(
         "reward_model": {
             # 这里不是启用 verl 内置 reward model，而是给样本 metadata 标明 reward 口径。
             # train_grpo_verl.py 已设置 reward_model.enable=False。
-            "style": "industrial_posttrain_verifier_with_deepseek_judge",
+            "style": "after_sales_trajectory_verifier",
             "ground_truth": entry["case_id"],
         },
         "extra_info": extra_info,
@@ -238,6 +239,6 @@ def _portable_path(path: Path) -> str:
     """Return a package-relative path when possible."""
 
     try:
-        return str(path.resolve().relative_to(Path.cwd().resolve()))
+        return path.resolve().relative_to(Path(__file__).resolve().parents[1]).as_posix()
     except ValueError:
-        return str(path)
+        return path.as_posix()

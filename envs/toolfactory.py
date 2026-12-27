@@ -20,6 +20,9 @@ from typing import Any
 from envs.sandbox_state import SandboxState
 from envs.schemas import ToolDefinition, ToolExecutionError
 
+# 待审批只允许发起审批、转人工和沟通。所有未列出的写（含未来新增的写）默认拒绝。
+PENDING_APPROVAL_WRITES = frozenset({"approval.create_case", "ticket.handoff", "message.reply"})
+
 # 生产工具实现模块的导入路径列表。
 # 每个模块内必须暴露一个名为 TOOL 的 ToolDefinition（见 _load_default_tools）。
 # 这里登记客服域线上可用的工具：读工具（crm/oms/tms/policy/warranty 等查询）与写工具
@@ -162,7 +165,7 @@ class ToolFactory:
 
         执行管线（任一步失败都会被下方 except 捕获并转成 ok=False 的 observation）：
           1. 取工具定义（不存在 -> unknown_tool）。
-          2. 校验必填参数（缺参 -> <name>_required，source=llm）。
+          2. 校验沙箱归属、运行时审批边界、工具参数。
           3. 故障注入：若 env 为该工具配了 transient_error/hard_error 且命中，直接返回环境注入错误
              （source=environment，不算模型的错），不再调 handler。
           4. handler 未实现 -> tool_not_implemented（source=runtime）。
@@ -171,7 +174,8 @@ class ToolFactory:
         base 字段（tool_name/arguments/tool_call_id/namespace_id）无论成败都回带，
         便于把 observation 关联回具体调用与所属 rollout 命名空间。
 
-        参数 context 携带运行期上下文（至少含 tool_call_id、namespace_id）；
+        参数 context 携带运行期上下文（至少含 tool_call_id、namespace_id）。
+        approval_required 由调用方的外部权限状态决定，模型参数、工具菜单和审批建单都不能修改它。
         env_snapshot 为只读世界状态；sandbox 为本 rollout 的可写台账。
         """
         tool_call_id = context.get("tool_call_id")
@@ -182,16 +186,24 @@ class ToolFactory:
             "tool_call_id": tool_call_id,
             "namespace_id": context.get("namespace_id"),
         }
+        if sandbox.namespace_id is not None and sandbox.namespace_id != context.get("namespace_id"):
+            return {**base, **ToolExecutionError("namespace_mismatch", source="runtime").to_observation()}
+        tool = None
         try:
-            # allowed_tools 是旧接口残留。runtime 不在这里做 case 级授权，避免“执行层截断轨迹”；
-            # 是否允许该写动作由 verifier 看完整轨迹后评分。
-            _ = allowed_tools  # compatibility only; verifier handles authorization, runtime no longer gates tools.
+            # allowed_tools 只为旧接口保留。不要用判分答案筛选模型可见工具。
+            _ = allowed_tools
             tool = self.get(tool_name)  # 1) 取定义（未知工具会抛 unknown_tool）
+            if tool.is_write and tool_name not in PENDING_APPROVAL_WRITES:
+                pending = context.get("approval_required", False)
+                if not isinstance(pending, bool):
+                    raise ToolExecutionError("invalid_approval_context", source="runtime")
+                if pending:
+                    raise ToolExecutionError("approval_required")
             tool.validate_args(arguments)  # 2) 必填参数校验（缺参算模型的错）
             # 3) 故障注入：环境主动制造的报错优先于真正执行；命中则直接返回，不碰 handler。
             injected = self._maybe_fault(tool_name, env_snapshot, context)
             if injected is not None:
-                return {**base, **injected}
+                raise ToolExecutionError(injected["error"], injected["message"], source=injected["source"])
             # 4) handler 缺失视为运行时问题（非模型责任）。
             if tool.handler is None:
                 raise ToolExecutionError("tool_not_implemented", source="runtime")
@@ -200,11 +212,13 @@ class ToolFactory:
             return {**base, "ok": True, "result": result}
         except ToolExecutionError as exc:
             # 结构化错误：原样转成 observation（保留 code/message/source 供 verifier 归因）。
-            return {**base, **exc.to_observation()}
+            failure = exc.to_observation()
         except Exception as exc:  # pragma: no cover - defensive wrapper for runtime stability
             # 兜底：任何未预期异常包成 runtime 错误，避免单次工具崩溃拖垮整条 rollout。
-            wrapped = ToolExecutionError("tool_runtime_error", str(exc), source="runtime")
-            return {**base, **wrapped.to_observation()}
+            failure = ToolExecutionError("tool_runtime_error", str(exc), source="runtime").to_observation()
+        if tool is not None and tool.is_write:
+            sandbox.log_attempt(tool_name, arguments, context, event="rejected", result=failure["error"])
+        return {**base, **failure}
 
     def _maybe_fault(
         self,

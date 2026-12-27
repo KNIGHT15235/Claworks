@@ -27,7 +27,7 @@ def main() -> int:
         high_reward=args.high_reward,
     )
     print(f"summary -> {ROOT / args.out}")
-    for key in ["case_count", "rollout_count", "mean_reward", "reward_std", "success_rate"]:
+    for key in ["case_count", "rollout_count", "mean_reward", "reward_std", "high_reward_rollout_rate"]:
         if key in summary:
             print(f"{key}: {summary[key]}")
     return 0

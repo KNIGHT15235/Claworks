@@ -1,13 +1,24 @@
 
 train_sft:
+  # Defaults for run_sft_stage.sh and train_sft.py. Limits apply after splitting.
   model: models/original_model/Qwen3-8B
-  train_file: data/sft/stage5/train.parquet
-  val_file: data/sft/stage5/val.parquet
-  max_length: 4096
-  truncation: left
-  train_max_samples: 1
-  val_max_samples: 1
-  total_training_steps: 1
+  train_file: data/sft/v2/train.parquet
+  val_file: data/sft/v2/val.parquet
+  nnodes: 1
+  nproc_per_node: 4
+  engine: fsdp
+  model_dtype: bfloat16
+  lr: 1.0e-5
+  train_batch_size: 4
+  micro_batch_size_per_gpu: 1
+  max_length: 12288
+  truncation: error
+  train_max_samples: 272
+  val_max_samples: 28
+  total_epochs: 1
+  total_training_steps: null
+  test_freq: 20
+  save_freq: -1
   logger:
     - console
     - wandb

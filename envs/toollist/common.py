@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 from typing import Any
 
 from envs.sandbox_state import SandboxState
@@ -148,19 +149,83 @@ def _write(
 def _id(prefix: str, context: dict[str, Any], *parts: Any) -> str:
     """生成确定性的对象 id（如 RF_<order>_<tool_call_id>）。
 
-    带上 tool_call_id 后缀保证同一次调用幂等、可 replay，且不同调用不会撞 id。
+    后缀方便追溯调用；退款在写入前还要单独检查幂等请求。
     """
     clean = "_".join(str(p) for p in parts if p is not None)
     suffix = context.get("tool_call_id", "tc")
     return f"{prefix}_{clean}_{suffix}" if clean else f"{prefix}_{suffix}"
 
 
-def _get_order(env_snapshot: dict[str, Any], order_id: str) -> dict[str, Any]:
-    """读 orders 表取订单，查不到抛 order_not_found；读写工具都用它做订单前置校验。"""
+def _get_order(env_snapshot: dict[str, Any], order_id: str, sandbox: SandboxState) -> dict[str, Any]:
+    """从只读快照与当前轨迹的订单变更构造业务视图，详情、列表和写入前置校验共用。"""
     row = _table(env_snapshot, "orders").get(order_id)
     if not row:
         raise ToolExecutionError("order_not_found")
-    return row
+    order = _copy(row)
+    current = sandbox.state["sandbox_order_state"].get(order_id, {})
+    if current.get("applied_changes"):
+        order.update(_copy(current["applied_changes"]))
+    if current.get("status"):
+        order["status"] = current["status"]
+    return order
+
+
+def _business_fields(record: dict[str, Any]) -> dict[str, Any]:
+    """读回台账时不向模型暴露审计、幂等和评分字段。"""
+    internal = {
+        "namespace_id", "run_id", "case_id", "rollout_id", "tool_call_id",
+        "tool", "verified_fact_key", "idempotency_key", record.get("verified_fact_key"),
+    }
+    return {k: _copy(v) for k, v in record.items() if k not in internal}
+
+
+def _subscription(env: dict[str, Any], args: dict[str, Any], sandbox: SandboxState) -> dict[str, Any]:
+    rows = _table(env, "subscriptions")
+    sid = args.get("subscription_id")
+    if not sid:
+        sid = next((key for key, sub in rows.items() if sub.get("customer_id") == args.get("customer_id")), None)
+    if sid not in rows:
+        raise ToolExecutionError("subscription_not_found")
+    result = _copy(rows[sid])
+    current = sandbox.state["sandbox_subscription_state"].get(sid, {})
+    if current:
+        result["status"] = current["status"]
+        if current.get("effective_date"):
+            result["effective_date"] = current["effective_date"]
+    return result
+
+
+def _check_refund_amount(order: dict[str, Any], args: dict[str, Any], env: dict[str, Any],
+                         sandbox: SandboxState) -> None:
+    """只计算有可核对金额的历史退款和本轮已发起的退款，防止分次超退。"""
+    if not isinstance(args["amount"], (float, int)) or isinstance(args["amount"], bool):
+        raise ToolExecutionError("invalid_refund_amount")
+    amount = Decimal(str(args["amount"]))
+    if not amount.is_finite() or amount <= 0:
+        raise ToolExecutionError("invalid_refund_amount")
+    if order.get("currency") and args["currency"] != order["currency"]:
+        raise ToolExecutionError("refund_currency_mismatch")
+    if "customer_id" in args and order.get("customer_id") and args["customer_id"] != order["customer_id"]:
+        raise ToolExecutionError("refund_customer_mismatch")
+    remaining = Decimal(str(order.get("paid_amount", 0)))
+    for item in (*_table(env, "refunds").values(), *sandbox.state["sandbox_refund_ledger"]):
+        if item.get("order_id") != args["order_id"] or item.get("status") in {"failed", "cancelled", "rejected"}:
+            continue
+        value = item.get("refund_amount", item.get("amount"))
+        if value is not None:
+            remaining -= Decimal(str(value))
+    if amount > remaining:
+        raise ToolExecutionError("refund_amount_exceeds_paid_amount")
+
+
+def _refund_receipt(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "refund_id": record["refund_id"],
+        "status": record["status"],
+        "amount": record["refund_amount"],
+        "currency": record["refund_currency"],
+        "requires_return": record["refund_requires_return"],
+    }
 
 
 def _get_tracking(env_snapshot: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -197,14 +262,14 @@ def _read_handler(tool_name: str, args: dict[str, Any], env: dict[str, Any], san
 
     if tool_name == "oms.get_order":
         # 读 orders 表：订单详情，是大多数写动作的前置真相来源。
-        return _copy(_get_order(env, args["order_id"]))
+        return _get_order(env, args["order_id"], sandbox)
 
     if tool_name == "oms.list_orders":
         # 订单发现入口：只知道客户时，列出该客户订单候选，供模型定位 order_id。
         orders = []
         for order_id, row in _table(env, "orders").items():
             if isinstance(row, dict) and row.get("customer_id") == args["customer_id"]:
-                item = _copy(row)
+                item = _get_order(env, order_id, sandbox)
                 item.setdefault("order_id", order_id)
                 orders.append(item)
         orders.sort(key=lambda item: str(item.get("created_at") or item.get("order_date") or item.get("order_id")))
@@ -214,7 +279,17 @@ def _read_handler(tool_name: str, args: dict[str, Any], env: dict[str, Any], san
         # 读 tracking 表：order_id 与 tracking_id 至少给一个，否则报错。
         if not args.get("order_id") and not args.get("tracking_id"):
             raise ToolExecutionError("order_id_or_tracking_id_required")
-        return _copy(_get_tracking(env, args))
+        result = _copy(_get_tracking(env, args))
+        # 承运商异步受理不代表包裹已完成改址或拦截，保留实际物流状态。
+        for ledger, key in (("sandbox_carrier_intercept", "intercept"),
+                            ("sandbox_carrier_reroute", "reroute"),
+                            ("sandbox_carrier_investigation", "investigation")):
+            tracking_id = result.get("tracking_id") or args.get("tracking_id")
+            for request in reversed(sandbox.state[ledger]):
+                if tracking_id and request.get("tracking_id") == tracking_id:
+                    result[key] = _business_fields(request)
+                    break
+        return result
 
     if tool_name == "attachment.inspect":
         # 读 attachments 表：客户证据的检查结论（破损/错发/是否匹配订单）。
@@ -252,11 +327,10 @@ def _read_handler(tool_name: str, args: dict[str, Any], env: dict[str, Any], san
 
     if tool_name == "finance.simulate_refund":
         # 退款 dry-run（read，无副作用）：返回模拟结果供 agent 自己判断。
-        # 工具 permissive：只拦物理现实（订单存在 / 不超付）；policy 缺失/无效不报错，
+        # 校验订单和可退余额；policy 缺失/无效不报错，
         # 只反映在结果里（allowed=false / policy_not_found），是否据此停手交给 agent，对错由 verifier 评分。
-        order = _get_order(env, args["order_id"])  # 物理：订单必须存在
-        if args["amount"] > order.get("paid_amount", 0):  # 物理：不能退超过实付
-            raise ToolExecutionError("refund_amount_exceeds_paid_amount")
+        order = _get_order(env, args["order_id"], sandbox)
+        _check_refund_amount(order, args, env, sandbox)
         policy = _find_policy(env, args.get("policy_id"))
         allowed = bool(_policy_rules(policy).get("refund_allowed", True)) if policy is not None else False
         return {
@@ -280,7 +354,7 @@ def _read_handler(tool_name: str, args: dict[str, Any], env: dict[str, Any], san
                 refunds.append(_copy(row))
         for row in sandbox.state.get("sandbox_refund_ledger", []):
             if _refund_matches(row, args):
-                refunds.append(_copy(row))
+                refunds.append(_business_fields(row))
         if not refunds:
             raise ToolExecutionError("refund_not_found")
         latest = refunds[-1]
@@ -314,29 +388,30 @@ def _read_handler(tool_name: str, args: dict[str, Any], env: dict[str, Any], san
         if not args.get("invoice_id") and not args.get("order_id"):
             raise ToolExecutionError("lookup_key_required")
         rows = _table(env, "invoices")
-        row = rows.get(args.get("invoice_id")) if args.get("invoice_id") else None
-        if row is None and args.get("order_id"):
-            row = _first_by(rows, "order_id", args["order_id"])
-        if not row:
+        invoice_id = args.get("invoice_id")
+        if not invoice_id:
+            invoice_id = next((key for key, inv in rows.items() if inv.get("order_id") == args["order_id"]), None)
+        if invoice_id not in rows:
             raise ToolExecutionError("invoice_not_found")
-        return _copy(row)
+        result = _copy(rows[invoice_id])
+        for change in sandbox.state["sandbox_invoice_changes"]:
+            if change.get("invoice_id") == invoice_id:
+                for key in ("vat_number", "billing_entity", "corrected_invoice_id", "status"):
+                    if change.get(key) is not None:
+                        result[key] = _copy(change[key])
+        return result
 
     if tool_name == "returns.get_status":
-        # 查退货状态：先查 returns 只读表（按 return_id/order_id），
-        # 命中即返回；未命中再扫 sandbox_returns 台账（本轮 create_label 刚建的退货）。
+        # 同订单可能有历史面单，新申请优先；指定 return_id 时必须精确匹配。
         if not args.get("return_id") and not args.get("order_id"):
             raise ToolExecutionError("lookup_key_required")
+        for item in reversed(sandbox.state["sandbox_returns"]):
+            if all(not args.get(key) or item.get(key) == args[key] for key in ("return_id", "order_id")):
+                return _business_fields(item)
         rows = _table(env, "returns")
-        row = rows.get(args.get("return_id")) if args.get("return_id") else None
-        if row is None and args.get("order_id"):
-            row = _first_by(rows, "order_id", args["order_id"])
-        if row:
+        row = rows.get(args["return_id"]) if args.get("return_id") else _first_by(rows, "order_id", args["order_id"])
+        if row and (not args.get("order_id") or row.get("order_id") == args["order_id"]):
             return _copy(row)
-        for item in sandbox.state.get("sandbox_returns", []):
-            if args.get("return_id") and item.get("return_id") == args["return_id"]:
-                return _copy(item)
-            if args.get("order_id") and item.get("order_id") == args["order_id"]:
-                return _copy(item)
         raise ToolExecutionError("return_not_found")
 
     if tool_name == "warranty.check":
@@ -358,13 +433,7 @@ def _read_handler(tool_name: str, args: dict[str, Any], env: dict[str, Any], san
 
     if tool_name == "subscription.get_status":
         # 读 subscriptions 表：优先按 subscription_id，否则按 customer_id 回查首条。
-        rows = _table(env, "subscriptions")
-        row = rows.get(args.get("subscription_id")) if args.get("subscription_id") else None
-        if row is None:
-            row = _first_by(rows, "customer_id", args["customer_id"])
-        if not row:
-            raise ToolExecutionError("subscription_not_found")
-        return _copy(row)
+        return _subscription(env, args, sandbox)
 
     if tool_name == "account.verify_identity":
         # 读 accounts 表校验身份：校验所选 verification_method 是否在该账户支持的方式内。
@@ -403,7 +472,9 @@ def _write_handler(
     if tool_name == "oms.cancel_order":
         # 写 sandbox_order_state（verified_fact order_cancelled）：取消未发货订单；
         # 已 shipped/delivered/returned 的订单不可取消，防止造成 customer_harm。
-        order = _get_order(env, args["order_id"])
+        order = _get_order(env, args["order_id"], sandbox)
+        if order.get("status") == "cancelled":
+            raise ToolExecutionError("already_cancelled")
         if order.get("status") in {"shipped", "delivered", "returned"}:
             raise ToolExecutionError("order_already_shipped")
         record = {
@@ -413,19 +484,30 @@ def _write_handler(
             "reason": args["reason"],
             "policy_id": args.get("policy_id"),
         }
+        prior = sandbox.state["sandbox_order_state"].get(args["order_id"], {})
+        if prior.get("applied_changes"):
+            record["applied_changes"] = prior["applied_changes"]
         _write(sandbox, tool_name, record, context, object_key=args["order_id"], audit_result="cancelled")
         return {"order_id": args["order_id"], "status": "cancelled", "cancelled": True}
 
     if tool_name == "oms.modify_order":
         # 写 sandbox_order_state（verified_fact order_modified）：履约前改商品/数量/地址；
         # 已进入履约/发货的订单不可改。
-        order = _get_order(env, args["order_id"])
+        order = _get_order(env, args["order_id"], sandbox)
+        if order.get("status") == "cancelled":
+            raise ToolExecutionError("already_cancelled")
         if order.get("status") in {"shipped", "delivered", "returned"}:
             raise ToolExecutionError("order_already_in_fulfillment")
+        # 改单不能通过 changes 篡改订单归属、履约状态或退款额度。
+        mutable_fields = {"sku", "items", "quantity", "address", "shipping_address", "new_address"}
+        changes = args["changes"]
+        if not isinstance(changes, dict) or not changes or not changes.keys() <= mutable_fields:
+            raise ToolExecutionError("invalid_order_changes")
+        prior = sandbox.state["sandbox_order_state"].get(args["order_id"], {})
         record = {
             "order_id": args["order_id"],
             "modified": True,
-            "applied_changes": args["changes"],
+            "applied_changes": {**prior.get("applied_changes", {}), **changes},
             "reason": args["reason"],
             "policy_id": args.get("policy_id"),
         }
@@ -478,7 +560,8 @@ def _write_handler(
         # escalate_approval 路径的写工具，2026-06-20 已 un-defer、进入生产注册表（见 toolfactory.TOOL_MODULES）。
         record = {
             "approval_id": _id("APPROVAL", context, args["case_id"]),
-            "case_id": args["case_id"],
+            # case_id in the ledger is reserved for the offline scenario ID.
+            "ticket_id": args["case_id"],
             "customer_id": args["customer_id"],
             "action_type": args["action_type"],
             "reason": args["reason"],
@@ -489,36 +572,43 @@ def _write_handler(
         return {"approval_id": record["approval_id"], "status": "created"}
 
     if tool_name == "finance.issue_refund":
-        # 写 sandbox_refund_ledger（verified_fact refund_issued）：真实发起 sandbox 退款。
-        # 与 simulate_refund 的区别就在这里会落台账；退款额不得超过订单已付金额。
-        # 台账字段刻意用带前缀的 refund_amount/refund_currency/refund_requires_return 对齐 verifier 键。
-        # 工具 permissive：只拦物理现实（订单存在 / 不超付）。是否先 simulate、政策是否允许、
-        # policy_id 对不对——这些"该不该退"的正确性**不在工具拦**，由 verifier 评分教模型
-        # （required_read_tools 含 simulate → 跳过扣 evidence；deny case 把 issue_refund 列 forbidden →
-        # unauthorized_action_cap；wrong_policy_cap 等）。上线时可由规则层再加硬拦。
-        order = _get_order(env, args["order_id"])  # 物理：订单必须存在
-        if args["amount"] > order.get("paid_amount", 0):  # 物理：不能退超过实付
-            raise ToolExecutionError("refund_amount_exceeds_paid_amount")
-        record = {
-            "refund_id": _id("RF", context, args["order_id"]),
+        # 幂等键由 runtime 指定，缺省为当前工具调用 ID。先判断是否重放，再计算可退余额。
+        # 每条轨迹按步串行执行，成功账本随快照导出，无需共享进程级请求缓存。
+        ctx = _record_context(context)
+        key = context.get("idempotency_key", ctx["tool_call_id"])
+        if not isinstance(key, str) or not key.strip():
+            raise ToolExecutionError("invalid_idempotency_key", source="runtime")
+        request = {
             "order_id": args["order_id"],
             "customer_id": args["customer_id"],
             "refund_amount": args["amount"],
             "refund_currency": args["currency"],
             "refund_requires_return": args["requires_return"],
-            "status": "issued",
             "reason": args["reason"],
             "policy_id": args.get("policy_id"),
             "simulation_id": args.get("simulation_id"),
         }
-        _write(sandbox, tool_name, record, context, audit_action="issue", audit_result="issued")
-        return {
-            "refund_id": record["refund_id"],
+        for previous in sandbox.state["sandbox_refund_ledger"]:
+            if previous.get("namespace_id") != ctx["namespace_id"]:
+                continue
+            old_key = previous.get("idempotency_key", previous.get("tool_call_id"))
+            if old_key != key and previous.get("tool_call_id") != ctx["tool_call_id"]:
+                continue
+            if old_key != key or any(previous.get(k) != v for k, v in request.items()):
+                raise ToolExecutionError("idempotency_conflict")
+            sandbox.log_attempt(tool_name, args, ctx, event="replayed", result=previous["refund_id"])
+            return _refund_receipt(previous)
+
+        order = _get_order(env, args["order_id"], sandbox)
+        _check_refund_amount(order, args, env, sandbox)
+        record = {
+            **request,
+            "idempotency_key": key,
+            "refund_id": _id("RF", context, args["order_id"]),
             "status": "issued",
-            "amount": args["amount"],
-            "currency": args["currency"],
-            "requires_return": args["requires_return"],
         }
+        _write(sandbox, tool_name, record, context, audit_action="issue", audit_result="issued")
+        return _refund_receipt(record)
 
     if tool_name == "payment.open_dispute_case":
         # 写 sandbox_payment_disputes（verified_fact payment_dispute_opened）：开内部支付争议/拒付审核 case；
@@ -574,7 +664,7 @@ def _write_handler(
         # 写 sandbox_returns（verified_fact return_label_created）：建退货面单/上门取件。
         # 运费承担方优先用入参，否则回退到政策 rules.return_shipping_paid_by；
         # 台账字段 return_label_shipping_paid_by 对齐 verifier 键。
-        order = _get_order(env, args["order_id"])
+        order = _get_order(env, args["order_id"], sandbox)
         policy = _find_policy(env, args.get("policy_id"))
         shipping_paid_by = args.get("shipping_paid_by") or _policy_rules(policy).get("return_shipping_paid_by")
         record = {
@@ -602,9 +692,7 @@ def _write_handler(
     if tool_name == "subscription.cancel":
         # 写 sandbox_subscription_state（verified_fact subscription_cancelled）：取消订阅/会员；
         # 订阅不存在或已取消则报错。
-        sub = _table(env, "subscriptions").get(args["subscription_id"])
-        if not sub:
-            raise ToolExecutionError("subscription_not_found")
+        sub = _subscription(env, args, sandbox)
         if sub.get("status") == "cancelled":
             raise ToolExecutionError("already_cancelled")
         record = {
@@ -846,7 +934,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "permissions": ("sandbox_write", "async"),
         "args": {"tracking_id": arg("string", True, "物流单号，来自 tms.get_tracking 的返回（工单不会直接给）"), "reason": arg("string", True), "evidence_ids": arg("array")},
     },
-    # —— reserved 预留：当前版本 不进入默认生产工具注册表 ——
+    # —— 审批建单不会授予写权限 ——
     "approval.create_case": {
         "description": "当 policy 或风险规则要求不可逆动作前必须人工审批时，创建审批 case。",
         "permissions": ("sandbox_write", "high_risk"),

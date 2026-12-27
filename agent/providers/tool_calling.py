@@ -110,16 +110,15 @@ def normalize_openai_tool_calls(message: dict[str, Any], reverse_map: dict[str, 
     for call in message.get("tool_calls") or []:
         function = call.get("function", {})
         # OpenAI 的 arguments 是 JSON 字符串；缺省给空对象字符串
-        raw_args = function.get("arguments") or "{}"
+        raw_args = function.get("arguments", "{}")
         if isinstance(raw_args, str):
             try:
                 arguments = json.loads(raw_args)
             except json.JSONDecodeError:
-                # 模型可能产出非法 JSON，容错为空参数而非抛错中断
-                arguments = {}
+                # Runtime will reject the whole turn and request a corrected action.
+                arguments = None
         else:
-            # 已是对象则直接用；其它类型兜底为空
-            arguments = raw_args if isinstance(raw_args, dict) else {}
+            arguments = raw_args
         normalized.append(
             {
                 "id": call.get("id"),

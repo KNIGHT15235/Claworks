@@ -9,7 +9,7 @@ sandbox 是"模型可改的世界"——写工具（发退款、建退货面单�
 1. namespace 隔离：每条 rollout 的写都打上 namespace_id，读取时按它过滤。verl 并发跑同一 case 的
    多条 rollout 时，这保证 A 的退款不会被 B 读到。
 2. 台账形状二分：多数台账是"追加列表"（每次写 append 一条）；少数表示"某对象的当前状态"
-   （订单/订阅/工单），用 dict 按对象 key 存（见 DICT_LEDGERS），后写覆盖先写，反映最新状态。
+   （订单/订阅/工单），用 dict 按对象 key 存当前状态。被覆盖的成功写单独归档供 verifier 取证。
 """
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from schemas.env_schema import default_sandbox
+from envs.schemas import ToolExecutionError
+from schemas.env_schema import SANDBOX_KEYS, default_sandbox
 
 
 # 写工具 -> {落哪个台账 ledger, 提供哪个 verified_fact_key} 的映射表。
@@ -65,7 +66,7 @@ WRITE_TOOL_FACTS: dict[str, dict[str, str]] = {
 
 # "状态型"台账：用 dict（按对象 key 存）而非 list。
 # 为什么按 key 存：订单/订阅/工单关心的是"该对象的当前状态"（取消/改单/关单/转人工），
-# 同一对象被多次写时应后写覆盖先写、只留最新态，而不是堆叠多条历史。
+# 同一对象的读取只看最新态，评分还要看被覆盖的历史。
 # 不在此集合内的台账都是"事件流"语义（每次写 append 一条，如退款、退货面单），保留全部历史。
 DICT_LEDGERS = {
     "sandbox_order_state",
@@ -87,6 +88,18 @@ class SandboxState:
         if initial:
             # 叠加 case 的初始状态；deepcopy 防止改动回流污染传入的字典/共享环境数据。
             base.update(deepcopy(initial))
+        # 允许未标记的初始业务记录，丢弃其他轨迹的写入（包括审计和归档）。
+        # 读工具直接查台账时也不会跨轨迹读，未标记记录不会被计作当前轨迹的写。
+        if namespace_id is not None:
+            def visible(row: Any) -> bool:
+                return isinstance(row, dict) and row.get("namespace_id") in (None, namespace_id)
+
+            for ledger in (*SANDBOX_KEYS, "sandbox_replaced_records"):
+                bucket = base.get(ledger)
+                if isinstance(bucket, list):
+                    base[ledger] = [row for row in bucket if visible(row)]
+                elif isinstance(bucket, dict):
+                    base[ledger] = {key: row for key, row in bucket.items() if visible(row)}
         # state 是本 rollout 的可写世界。只读表永远不放这里，避免工具把 环境数据真值改掉。
         self.state = base
         # namespace_id 是读写过滤的默认命名空间；records_for_tool 不显式传时会使用它。
@@ -106,8 +119,24 @@ class SandboxState:
 
         deepcopy 是为了导出后即使内部 state 再被改也不影响已导出的快照。
         """
-        # 导出的是完整 sandbox，不只导出本 namespace 的记录；verifier 读取时再按 namespace 过滤。
         return deepcopy(self.state)
+
+    def log_attempt(
+        self, tool_name: str, arguments: dict[str, Any], context: dict[str, Any],
+        *, event: str, result: str, action: str | None = None,
+    ) -> None:
+        """区分已提交、被拒和幂等重放。只有业务台账能证明动作实际发生。"""
+        if self.namespace_id is not None and context.get("namespace_id") != self.namespace_id:
+            raise ToolExecutionError("namespace_mismatch", source="runtime")
+        self.state["sandbox_audit_log"].append({
+            "tool": tool_name,
+            "event": event,
+            "action": action or tool_name.split(".")[-1],
+            "args": deepcopy(arguments),
+            "result": result,
+            **{key: context.get(key) for key in
+               ("namespace_id", "run_id", "case_id", "rollout_id", "tool_call_id")},
+        })
 
     def write_record(
         self,
@@ -136,13 +165,15 @@ class SandboxState:
         if tool_name not in WRITE_TOOL_FACTS:
             # 非写工具/未登记映射的工具不应走到这里，属调用方逻辑错误。
             raise KeyError(f"tool has no sandbox write mapping: {tool_name}")
+        if self.namespace_id is not None and namespace_id != self.namespace_id:
+            raise ToolExecutionError("namespace_mismatch", source="runtime")
         # mapping 是写工具到台账/事实键的唯一来源，verifier 和写工具都共享这套口径。
         mapping = WRITE_TOOL_FACTS[tool_name]
         ledger = mapping["ledger"]  # 目标台账名
         fact = mapping["fact"]      # 该写工具对应的 verified_fact_key
         # enriched：业务字段 + 溯源元信息 + 事实标记。fact=True 与 verified_fact_key 让 verifier 一眼认出该事实。
         enriched = {
-            **record,
+            **deepcopy(record),
             "tool": tool_name,
             "namespace_id": namespace_id,
             "run_id": run_id,
@@ -158,6 +189,9 @@ class SandboxState:
             key = object_key or record.get("order_id") or record.get("subscription_id")
             key = key or record.get("ticket_id") or tool_call_id
             bucket = self.state.setdefault(ledger, {})
+            # 不能让后续改单/关单掩盖前一笔违规操作，也不能把失败尝试当成成功写。
+            if key in bucket and bucket[key].get("namespace_id") == namespace_id:
+                self.state.setdefault("sandbox_replaced_records", []).append(bucket[key])
             bucket[key] = enriched
         else:
             # 事件流台账：直接 append，保留每次写的完整历史。
@@ -165,18 +199,9 @@ class SandboxState:
         # 审计日志：每次写都留痕。
         # action 缺省取工具名最后一段（如 finance.issue_refund -> issue_refund）；
         # result 缺省取记录的 status，否则记 "ok"。审计仅供追溯/调试，不作 outcome 真值。
-        self.state.setdefault("sandbox_audit_log", []).append(
-            {
-                "tool": tool_name,
-                "action": audit_action or tool_name.split(".")[-1],
-                "args": deepcopy(record),
-                "result": audit_result or record.get("status") or "ok",
-                "namespace_id": namespace_id,
-                "run_id": run_id,
-                "case_id": case_id,
-                "rollout_id": rollout_id,
-                "tool_call_id": tool_call_id,
-            }
+        self.log_attempt(
+            tool_name, record, enriched, event="committed", action=audit_action,
+            result=audit_result or record.get("status") or "ok",
         )
         return deepcopy(enriched)
 
@@ -184,7 +209,7 @@ class SandboxState:
         """取某写工具在指定命名空间下写出的全部记录（已隔离过滤）。
 
         三层过滤：
-          1. 取该工具对应的台账（dict 台账取 values，list 台账原样）。
+          1. 取该工具对应的台账（dict 台账还需合并被覆盖的成功写）。
           2. 按 namespace_id 过滤，只留本 rollout 的记录（默认用 self.namespace_id），保证并发隔离。
           3. 若该台账被多个工具共用（如 sandbox_order_state 被 cancel/modify 共用），
              再按 fact 字段 / tool 名细分，只留属于本工具的那条 fact——
@@ -197,7 +222,11 @@ class SandboxState:
         # 取台账：dict 台账默认空 dict、list 台账默认空 list，避免类型不一致。
         ledger = self.state.get(mapping["ledger"], [] if mapping["ledger"] not in DICT_LEDGERS else {})
         if isinstance(ledger, dict):
-            records = list(ledger.values())  # 状态型台账：取所有对象的当前状态
+            records = [
+                row for row in self.state.get("sandbox_replaced_records", [])
+                if row.get("tool") == tool_name
+            ]
+            records.extend(ledger.values())
         else:
             records = list(ledger)
         # 命名空间过滤：只保留属于本 rollout 的写，实现并发隔离。

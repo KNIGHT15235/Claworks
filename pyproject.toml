@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "industrial-posttrain-project"
 version = "0.1.0"
-description = "Phase 1 skeleton for after-sales Agentic RL post-training."
+description = "Multi-turn post-training and sandbox evaluation for after-sales agents."
 requires-python = ">=3.10"
 dependencies = [
   "jinja2>=3.1",
@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+data = ["pandas", "pyarrow", "PyYAML>=6"]
 monitoring = [
   "tensorboard>=2.15",
   "wandb>=0.17",

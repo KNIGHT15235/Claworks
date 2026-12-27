@@ -1,5 +1,5 @@
 
 project:
   name: industrial_posttrain_training
-  version: stage1
+  version: v2
   seed: 42

@@ -11,8 +11,8 @@
 # 常用覆盖方式：
 #   MODEL=models/original_model/Qwen3-8B \
 #   NNODES=1 \
-#   NPROC_PER_NODE=64 \
-#   TOTAL_STEPS=166 \
+#   NPROC_PER_NODE=4 \
+#   TOTAL_STEPS=auto \
 #   RUN_NAME=sft_qwen3_8b_stage_$(date +%Y%m%d_%H%M%S) \
 #   bash scripts/run_sft_stage.sh
 #
@@ -30,16 +30,16 @@ PYTHON="${PYTHON:-$ROOT/.venv-verl/bin/python}"
 # 模型路径。默认 Qwen3-8B。
 MODEL="${MODEL:-models/original_model/Qwen3-8B}"
 
-# 分布式规模。默认 1 节点 x 64 GPU；多节点时设置 NNODES/NPROC_PER_NODE/NODE_RANK/MASTER_ADDR。
+# 分布式规模。默认 1 节点 x 4 GPU；多节点时设置 NNODES/NPROC_PER_NODE/NODE_RANK/MASTER_ADDR。
 NNODES="${NNODES:-1}"
-NPROC_PER_NODE="${NPROC_PER_NODE:-64}"
+NPROC_PER_NODE="${NPROC_PER_NODE:-4}"
 NODE_RANK="${NODE_RANK:-0}"
 MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 MASTER_PORT="${MASTER_PORT:-29500}"
 
-# SFT 数据。默认使用发布包内已构造好的 stage5 SFT parquet；不修改 batch 源数据。
-TRAIN_FILE="${TRAIN_FILE:-data/sft/stage5/train.parquet}"
-VAL_FILE="${VAL_FILE:-data/sft/stage5/val.parquet}"
+# SFT 数据。使用 build_training_data.sh 新建的 v2 分区。
+TRAIN_FILE="${TRAIN_FILE:-data/sft/v2/train.parquet}"
+VAL_FILE="${VAL_FILE:-data/sft/v2/val.parquet}"
 
 # 运行名。用于 W&B experiment、checkpoint 目录、日志文件。
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
@@ -55,12 +55,14 @@ MERGED_MODEL_DIR="${MERGED_MODEL_DIR:-models/${RUN_NAME}_hf}"
 PROJECT="${PROJECT:-${WANDB_PROJECT:-industrial_posttrain_training}}"
 LOGGER="${LOGGER:-console,wandb}"
 
-# 样本数量。-1 表示使用对应 parquet 的全部样本。
-TRAIN_MAX_SAMPLES="${TRAIN_MAX_SAMPLES:--1}"
-VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
+# 分区内读取上限。样本不足时按实际条数读取，-1 表示不设上限。
+TRAIN_MAX_SAMPLES="${TRAIN_MAX_SAMPLES:-272}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:-28}"
 
-# 总训练 step。当前 SFT 池 train split 121 条，batch_size=1 时 121 step = 1 epoch（跑满全部 case）。
-TOTAL_STEPS="${TOTAL_STEPS:-121}"
+# 自动按 dataloader 长度计算 1 个 epoch，支持显式指定较短的调试步数。
+TOTAL_STEPS="${TOTAL_STEPS:-auto}"
+TOTAL_EPOCHS="${TOTAL_EPOCHS:-1}"
+MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
 
 # SFT 验证频率。设为 20 可以看到验证 loss 曲线；设为 -1 则只在最后验证。
 TEST_FREQ="${TEST_FREQ:-20}"
@@ -68,13 +70,13 @@ TEST_FREQ="${TEST_FREQ:-20}"
 # checkpoint 保存频率。-1 表示只保存最终 checkpoint；设为 20 会额外保存中间点。
 SAVE_FREQ="${SAVE_FREQ:--1}"
 
-# Qwen3 当前样本较长，12288 是已验证不会截掉监督 token 的安全长度。
+# 默认保留较长的工具调用上下文，并在训练前检查监督 token。
 MAX_LENGTH="${MAX_LENGTH:-12288}"
-TRUNCATION="${TRUNCATION:-left}"
+TRUNCATION="${TRUNCATION:-error}"
 
-# 8B 训练时可继续从 1 开始，显存允许再调大。
-TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-1}"
+# 默认每卡一条，保证全局 batch 能按数据并行度整分。
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
+TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-$((NNODES * NPROC_PER_NODE * MICRO_BATCH_SIZE))}"
 
 # SFT 学习率。
 LR="${LR:-1e-5}"
@@ -158,6 +160,8 @@ print_config() {
   TRAIN_MAX_SAMPLES=$TRAIN_MAX_SAMPLES
   VAL_MAX_SAMPLES=$VAL_MAX_SAMPLES
   TOTAL_STEPS=$TOTAL_STEPS
+  TOTAL_EPOCHS=$TOTAL_EPOCHS
+  MODEL_DTYPE=$MODEL_DTYPE
   TEST_FREQ=$TEST_FREQ
   SAVE_FREQ=$SAVE_FREQ
   MAX_LENGTH=$MAX_LENGTH
@@ -186,7 +190,8 @@ cmd=(
   --project "$PROJECT"
   --train-max-samples "$TRAIN_MAX_SAMPLES"
   --val-max-samples "$VAL_MAX_SAMPLES"
-  --total-training-steps "$TOTAL_STEPS"
+  --total-epochs "$TOTAL_EPOCHS"
+  --model-dtype "$MODEL_DTYPE"
   --test-freq "$TEST_FREQ"
   --save-freq "$SAVE_FREQ"
   --max-length "$MAX_LENGTH"
@@ -201,6 +206,10 @@ cmd=(
   --master-addr "$MASTER_ADDR"
   --master-port "$MASTER_PORT"
 )
+
+if [[ "$TOTAL_STEPS" != "auto" ]]; then
+  cmd+=(--total-training-steps "$TOTAL_STEPS")
+fi
 
 if [[ "$SKIP_LOSS_MASK_CHECK" == "1" ]]; then
   cmd+=(--skip-loss-mask-check)
@@ -243,7 +252,7 @@ fi
 
 echo "[sft] final_checkpoint=$final_ckpt" | tee -a "$LOG_FILE"
 
-if [[ "$MERGE_HF" == "1" ]]; then
+if [[ "$MERGE_HF" == "1" && "$NODE_RANK" == "0" ]]; then
   merged_abs="$(abs_path "$MERGED_MODEL_DIR")"
   merge_cmd=(
     # verl SFT 默认保存 FSDP checkpoint；推理/继续训练常用 HF 格式，所以这里训练后自动 merge。
@@ -258,6 +267,14 @@ if [[ "$MERGE_HF" == "1" ]]; then
     echo "[sft] merge failed: exit_code=$merge_status" | tee -a "$LOG_FILE"
     exit "$merge_status"
   fi
+  if [[ ! -f "$merged_abs/config.json" ]]; then
+    echo "[sft] missing exported model config in $merged_abs" >&2
+    exit 1
+  fi
+  # 只在导出成功后原子更新指针，旧实验仍有各自的模型目录。
+  mkdir -p "$ROOT/models"
+  printf '%s\n' "$merged_abs" > "$ROOT/models/latest_sft.txt.$$"
+  mv -f "$ROOT/models/latest_sft.txt.$$" "$ROOT/models/latest_sft.txt"
   echo "[sft] merged_hf_model=$merged_abs" | tee -a "$LOG_FILE"
 fi
 

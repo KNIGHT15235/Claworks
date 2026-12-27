@@ -97,6 +97,7 @@ class APIProvider:
             sampling_config=sampling_config or {},
             # 记录服务端实际返回的模型名（可能与配置名不同）
             served_model_name=data.get("model"),
+            finish_reason=data["choices"][0].get("finish_reason"),
         )
 
 

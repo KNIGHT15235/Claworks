@@ -24,7 +24,7 @@ def main() -> int:
     # batch 是已经构造并校验过的四件套目录：case、env_snapshot、verifier_spec、gold。
     parser.add_argument("--batch", default="data/batches/sft")
     # out 是派生训练数据目录。写到这里可以保证不触碰原始 authoring/spec 数据。
-    parser.add_argument("--out", default="data/sft/stage5")
+    parser.add_argument("--out", default="data/sft/v2")
     # 简单稳定切分：排序后每 val_every 条取 1 条进 val。
     parser.add_argument("--val-every", type=int, default=10)
     parser.add_argument("--jsonl-only", action="store_true", help="Write JSONL/manifest without parquet.")

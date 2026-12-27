@@ -25,6 +25,7 @@ agent loop adapter 调用。
 """
 
 import json
+from copy import deepcopy
 import re
 from hashlib import sha256
 from dataclasses import asdict, is_dataclass
@@ -35,6 +36,7 @@ from agent.prompts.templates import PROMPT_TEMPLATE_VERSION, prompt_hash, render
 from agent.providers.base import ModelOutput, ModelProvider
 from agent.rollout_store import make_rollout_id, make_run_id
 from agent.trajectory import Trajectory
+from agent.task_policy import hold_sensitive_writes
 from envs.namespace import build_namespace_id
 from envs.sandbox_state import SandboxState
 from envs.toolfactory import ToolFactory
@@ -63,7 +65,12 @@ def parse_tool_calls(text: str) -> tuple[list[dict[str, Any]], str | None]:
     """
     # finditer 会保留所有匹配块；如果同一步模型输出多个 <tool_call>，runtime 会如实记录并执行，
     # verifier 再用 multi_tool_per_step_cap 判协议违规。
+    text = strip_reasoning_blocks(text)
+    if "<think>" in text or "</think>" in text:
+        return [], "incomplete_reasoning_block"
     matches = list(TOOL_CALL_RE.finditer(text))
+    if text.count("<tool_call>") != len(matches) or text.count("</tool_call>") != len(matches):
+        return [], "incomplete_tool_call"
     if not matches:
         # 没有 tool_call 标签：不是错误，交给上层当作最终回复处理。
         return [], None
@@ -183,6 +190,7 @@ def run_agent_loop(
     case: dict[str, Any],
     env_snapshot: dict[str, Any],
     provider: ModelProvider,
+    verifier_spec: dict[str, Any] | None = None,
     tool_factory: ToolFactory | None = None,
     run_id: str | None = None,
     rollout_id: str | None = None,
@@ -195,6 +203,7 @@ def run_agent_loop(
     参数：
     - ``case`` / ``env_snapshot``：业务工单与环境快照（只读读表 + sandbox 初始台账）。
     - ``provider``：模型来源抽象，统一 ``generate(messages, sampling_config, tools)``。
+    - ``verifier_spec``：可信任务规约，仅用于沙箱审批门禁，不拼进模型消息。
     - ``tool_factory``：工具注册与执行器；为 None 时用默认 ToolFactory。
     - ``run_id`` / ``rollout_id``：身份字段，与 case_id 一起决定 sandbox 隔离命名空间；
       未显式传入时 runtime 会生成一个唯一 run_id，并使用 ``rollout_0001``。
@@ -225,6 +234,7 @@ def run_agent_loop(
     run_id = run_id or make_run_id()
     rollout_id = rollout_id or make_rollout_id(1)
     case_id = case["case_id"]  # case_id 必须存在（用 [] 而非 .get，缺了应当直接报错）
+    approval_required = hold_sensitive_writes(case, env_snapshot, verifier_spec)
     # namespace_id = run_id + case_id + rollout_id：sandbox 写隔离键，保证并发 rollout
     # 之间不共享可变状态。
     namespace_id = build_namespace_id(run_id, case_id, rollout_id)
@@ -291,6 +301,9 @@ def run_agent_loop(
         # 作为版本对齐字段，不必每步重复。
         if not trajectory.model_metadata:
             trajectory.model_metadata = output.metadata()
+        if output.finish_reason in {"length", "abort", "aborted", "content_filter"}:
+            trajectory.model_metadata["termination"] = output.finish_reason
+            break
 
         # --- tool_call 双解析路径 ---
         # 路径 1（优先）：provider 原生 function-calling 返回的结构化 tool_calls（可能不止一个）。
@@ -299,6 +312,9 @@ def run_agent_loop(
         # 路径 2（回退）：没有原生 tool_calls 时，从 raw_text 里解析 Qwen3 <tool_call> XML 块。
         if not tool_calls:
             tool_calls, parse_error = parse_tool_calls(output.raw_text)
+        elif any(not isinstance(c.get("name"), str) or not c["name"].strip()
+                 or not isinstance(c.get("arguments"), dict) for c in tool_calls):
+            parse_error = "invalid_native_tool_call_shape"
 
         # 观测：本步模型输出（剥掉 <think> 后的可读文本 + 解析结果摘要）。
         _emit(
@@ -327,7 +343,8 @@ def run_agent_loop(
             trajectory.tool_errors.append(error_observation)
             _emit({"type": "parse_error", "step": step_index + 1, "message": parse_error})
             # 把模型这步的原始输出也回放进 messages（保留它写错的内容，便于它看到自己的错误）。
-            messages.append(output.assistant_message or {"role": "assistant", "content": output.raw_text})
+            # Malformed native calls cannot be sent back without matching tool messages.
+            messages.append({"role": "assistant", "content": output.raw_text})
             # 用模板生成下一条 user 消息，而不是直接拼字符串，保持提示词版本可追踪。
             feedback = render_prompt("tool_error_feedback.txt", {"error_observation": error_observation})
             messages.append({"role": "user", "content": feedback})
@@ -346,15 +363,21 @@ def run_agent_loop(
         # runtime permissive：照实执行模型这一步给的全部 tool_call，并在 parsed_actions 里**保留
         # step / tool_call_index**。一步给多个工具是被禁的协议违规，但**不由 runtime 终止**——
         # 交给 verifier 从 parsed_actions 按 step 分组检测、判 reward=0（评分定标，轨迹忠实记录）。
-        messages.append(output.assistant_message or {"role": "assistant", "content": output.raw_text})
+        assistant = deepcopy(output.assistant_message or {"role": "assistant", "content": output.raw_text})
+        messages.append(assistant)
         for call_index, tool_call in enumerate(tool_calls, start=1):
             # tool_call_id：优先用模型/ provider 带的 id，否则用步号+同步调用序号兜底生成。
             tool_call_id = tool_call.get("id") or _fallback_tool_call_id(step_index, call_index, len(tool_calls))
+            used = {a["tool_call_id"] for a in trajectory.parsed_actions}
+            while tool_call_id in used:
+                tool_call_id = f"retry_{step_index + 1}_{call_index}_{tool_call_id}"
+            if assistant.get("tool_calls"):
+                assistant["tool_calls"][call_index - 1]["id"] = tool_call_id
             parsed = {
+                **tool_call,
                 "step": step_index + 1,
                 "tool_call_index": call_index,
                 "tool_call_id": tool_call_id,
-                **tool_call,
             }
             # parsed_actions 记录模型「想做什么」；tool_observations 记录环境「实际返回什么」。
             # 两者通过 tool_call_id 关联，verifier 会同时看这两张表。
@@ -372,6 +395,8 @@ def run_agent_loop(
             # context：runtime 注入的工程字段，
             # 工具执行时据此做 namespace 隔离、审计 log 标记。
             context = {
+                "approval_required": approval_required,
+                "idempotency_key": tool_call.get("id") or tool_call_id,
                 "run_id": run_id,
                 "case_id": case_id,
                 "rollout_id": rollout_id,
@@ -382,7 +407,7 @@ def run_agent_loop(
             # 故障注入、生成 observation。runtime 自己不碰业务逻辑。
             observation = tool_factory.execute(
                 tool_call["name"],
-                tool_call["arguments"],
+                parsed.get("arguments", {}),
                 env_snapshot=env_snapshot,
                 sandbox=sandbox,
                 context=context,

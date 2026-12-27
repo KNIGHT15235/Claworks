@@ -57,6 +57,7 @@ class ModelOutput:
     sampling_config: dict[str, Any] = field(default_factory=dict)
     tokenizer_version: str | None = None
     served_model_name: str | None = None
+    finish_reason: str | None = None
 
     def metadata(self) -> dict[str, Any]:
         """汇总可用于审计/复现的元数据（不含 raw_text、tool_calls 等内容主体）。
@@ -70,6 +71,7 @@ class ModelOutput:
             "sampling_config": self.sampling_config,
             "tokenizer_version": self.tokenizer_version,
             "served_model_name": self.served_model_name,
+            "finish_reason": self.finish_reason,
             "token_usage": self.token_usage,
         }
 
